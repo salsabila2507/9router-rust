@@ -453,6 +453,32 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
         };
     }
+    if provider == crate::anthropic::PROVIDER_ID {
+        // Test Anthropic OAuth: GET profile dengan Bearer + header oauth
+        let conn = body["connectionId"].as_str()
+            .and_then(|id| s.db.get_connection(id))
+            .or_else(|| s.db.active_connections(&provider).into_iter().next());
+        let conn = match conn {
+            Some(c) => c,
+            None => return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":"tidak ada koneksi claude aktif"}))).into_response(),
+        };
+        let conn = match crate::anthropic::ensure_fresh(&s.db, &s.client, &conn, false).await {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::OK, Json(json!({"ok":false,"error":e}))).into_response(),
+        };
+        let plain = crate::mistral::decrypt_data(&conn["data"]);
+        let mut rb = s.client.get(crate::anthropic::PROFILE_URL)
+            .bearer_auth(plain["accessToken"].as_str().unwrap_or(""));
+        for (k, v) in crate::anthropic::oauth_headers() { rb = rb.header(k, v); }
+        return match rb.send().await {
+            Ok(r) => {
+                let st = r.status().as_u16();
+                let txt = r.text().await.unwrap_or_default();
+                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+            }
+            Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
+        };
+    }
     if provider == crate::mistral::PROVIDER_ID {
         // Test Mistral: GET https://api.mistral.ai/v1/models dengan Bearer id_token (+refresh bila perlu)
         let conn = body["connectionId"].as_str()
@@ -784,6 +810,132 @@ pub async fn codex_refresh_conn(State(s): State<AppState>, headers: HeaderMap, P
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"bukan koneksi codex"}))).into_response();
     }
     match crate::codex::ensure_fresh(&s.db, &s.client, &conn, true).await {
+        Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response(),
+    }
+}
+
+// ---------- Anthropic (Claude) OAuth (authorization_code + PKCE, port 8080) ----------
+
+async fn create_anthropic_connection(s: &AppState, tokens: crate::anthropic::Tokens, name: Option<String>) -> Result<Value, String> {
+    let data_plain = crate::anthropic::map_tokens(&tokens, crate::mistral::now_ms());
+    // best-effort profil untuk nama/email tampilan
+    let email = crate::anthropic::fetch_profile_email(&s.client, &tokens.access_token).await;
+    let name = name.filter(|x| !x.is_empty())
+        .unwrap_or_else(|| if !email.is_empty() { email.clone() } else { "Claude (OAuth)".to_string() });
+    let mut id = new_id();
+    if !email.is_empty() {
+        for existing in s.db.list_connections(Some(crate::anthropic::PROVIDER_ID)) {
+            if existing["email"].as_str() == Some(email.as_str()) {
+                id = existing["id"].as_str().unwrap_or("").to_string();
+                break;
+            }
+        }
+    }
+    let conn = json!({
+        "provider": crate::anthropic::PROVIDER_ID,
+        "authType": "oauth",
+        "name": name,
+        "email": if email.is_empty() { Value::Null } else { json!(email) },
+        "priority": 0,
+        "isActive": 1,
+        "data": crate::mistral::encrypt_data(&data_plain),
+    });
+    s.db.upsert_connection(&id, &conn).map_err(|e| e.to_string())?;
+    Ok(masked_conn(s, &id))
+}
+
+async fn exchange_and_connect_anthropic(s: &AppState, code: &str, state: &str, name: Option<String>) -> Result<Value, String> {
+    let session = s.pkce_sessions.lock().unwrap().remove(state)
+        .ok_or_else(|| "state PKCE tidak dikenal / sudah dipakai / kedaluwarsa — klik Connect lagi".to_string())?;
+    if crate::mistral::now_ms() - session.created_ms > 10 * 60 * 1000 {
+        return Err("sesi PKCE kedaluwarsa (10 menit) — klik Connect lagi".into());
+    }
+    let tokens = crate::anthropic::exchange_code_http(&s.client, code, state, &session.verifier).await?;
+    create_anthropic_connection(s, tokens, name).await
+}
+
+/// GET /api/oauth/anthropic/auth-url — mulai OIDC Anthropic (auth-code + PKCE).
+pub async fn anthropic_auth_url(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    let verifier = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let state = uuid::Uuid::new_v4().simple().to_string();
+    {
+        let mut map = s.pkce_sessions.lock().unwrap();
+        let now = crate::mistral::now_ms();
+        map.retain(|_, v| now - v.created_ms <= 10 * 60 * 1000);
+        map.insert(state.clone(), crate::mistral::PkceSession { verifier: verifier.clone(), nonce: state.clone(), created_ms: now });
+    }
+    let challenge = crate::mistral::pkce_challenge(&verifier);
+    let url = crate::anthropic::build_authorization_url(&state, &challenge);
+    (StatusCode::OK, Json(json!({
+        "url": url, "authorization_url": url,
+        "redirect_uri": crate::anthropic::REDIRECT_URI,
+        "expires_in": 600,
+    }))).into_response()
+}
+
+/// GET callback Anthropic (listener 8080 /callback): tukar code, tampilkan halaman hasil.
+pub async fn anthropic_callback(State(s): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let html = |ok: bool, msg: &str| {
+        let color = if ok { "#3fb950" } else { "#f85149" };
+        axum::response::Html(format!("<!doctype html><meta charset=utf-8><title>Claude OIDC</title><body style='font-family:system-ui;background:#101418;color:#e6edf3;padding:40px'><h2 style='color:{color}'>{msg}</h2><p>Silakan kembali ke dashboard 9router di tab semula.</p></body>"))
+    };
+    if let Some(err) = q.get("error") {
+        return (StatusCode::BAD_REQUEST, html(false, &format!("Login Claude gagal: {err}"))).into_response();
+    }
+    let (Some(code), Some(state)) = (q.get("code"), q.get("state")) else {
+        return (StatusCode::BAD_REQUEST, html(false, "Parameter code/state hilang pada callback.")).into_response();
+    };
+    match exchange_and_connect_anthropic(&s, code, state, None).await {
+        Ok(_) => (StatusCode::OK, html(true, "Claude (Anthropic) terhubung (OIDC).")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, html(false, &format!("Gagal menyelesaikan login: {e}"))).into_response(),
+    }
+}
+
+/// POST /api/oauth/anthropic/exchange {callbackUrl|code, state?, name?} — fallback paste-callback (tanpa tunnel).
+pub async fn anthropic_exchange_paste(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let mut code = body["code"].as_str().unwrap_or("").to_string();
+    let mut state = body["state"].as_str().unwrap_or("").to_string();
+    if let Some(url) = body["callbackUrl"].as_str().or_else(|| body["callback_url"].as_str()) {
+        if let Some(qs) = url.split('?').nth(1) {
+            for pair in qs.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k { "code" => code = pct_decode(v), "state" => state = pct_decode(v), _ => {} }
+                }
+            }
+        }
+    }
+    if code.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"code kosong (tempel URL callback penuh)"}))).into_response();
+    }
+    if state.is_empty() {
+        let sessions = s.pkce_sessions.lock().unwrap();
+        if sessions.len() == 1 {
+            state = sessions.keys().next().cloned().unwrap_or_default();
+        } else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"state tidak ada di callbackUrl"}))).into_response();
+        }
+    }
+    let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string());
+    match exchange_and_connect_anthropic(&s, &code, &state, name).await {
+        Ok(conn) => (StatusCode::OK, Json(json!({"status":"ok","connection": conn}))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response(),
+    }
+}
+
+/// POST /api/connections/{id}/anthropic/refresh — paksa refresh token Claude sekarang.
+pub async fn anthropic_refresh_conn(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let conn = match s.db.get_connection(&id) {
+        Some(c) => c,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error":"koneksi tidak ditemukan"}))).into_response(),
+    };
+    if conn["provider"] != crate::anthropic::PROVIDER_ID {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"bukan koneksi claude"}))).into_response();
+    }
+    match crate::anthropic::ensure_fresh(&s.db, &s.client, &conn, true).await {
         Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response(),
     }

@@ -320,11 +320,12 @@ fn conn_key(conn: &Value) -> String {
         .find_map(|k| plain[k].as_str()).unwrap_or("").to_string()
 }
 
-fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, upstream_model: &str, req: &Value, conn: &Value, stream: bool) -> reqwest::RequestBuilder {
+fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, upstream_model: &str, req: &Value, conn: &Value, stream: bool) -> (reqwest::RequestBuilder, Option<std::collections::HashMap<String, String>>) {
     let key = conn_key(conn);
     let mut body: Value;
-    let url: String;
+    let mut url: String;
     let mut rb: reqwest::RequestBuilder;
+    let mut cloak_map: Option<std::collections::HashMap<String, String>> = None;
     match up.format.as_str() {
         "codex" => {
             url = registry::chat_url(&up.url.clone(), "codex", upstream_model);
@@ -340,10 +341,23 @@ fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, ups
             }
         }
         "claude" => {
+            let plain = crate::mistral::decrypt_data(&conn["data"]);
+            let oauth_token = plain["accessToken"].as_str().unwrap_or("").to_string();
+            let is_oauth = !oauth_token.is_empty();
             url = registry::chat_url(&up.base, "claude", upstream_model);
+            if is_oauth && !url.contains('?') { url.push_str("?beta=true"); }
             body = translate::openai_to_claude(req, upstream_model);
             body["stream"] = json!(stream);
-            rb = client.post(&url).header("x-api-key", &key).header("anthropic-version", "2023-06-01");
+            if is_oauth {
+                let m = crate::anthropic::cloak_claude_tools(&mut body);
+                if !m.is_empty() { cloak_map = Some(m); }
+                rb = client.post(&url).bearer_auth(&oauth_token);
+                for (k, v) in crate::anthropic::oauth_headers() {
+                    rb = rb.header(k, v);
+                }
+            } else {
+                rb = client.post(&url).header("x-api-key", &key).header("anthropic-version", "2023-06-01");
+            }
         }
         "gemini" => {
             let verb = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
@@ -376,7 +390,7 @@ fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, ups
     if let Some(hdrs) = conn["data"]["customHeaders"].as_object() {
         for (k, v) in hdrs { if let Some(s) = v.as_str() { rb = rb.header(k.clone(), s); } }
     }
-    rb.header("content-type", "application/json").json(&body)
+    (rb.header("content-type", "application/json").json(&body), cloak_map)
 }
 
 fn is_flaky_openai(v: &Value) -> bool {
@@ -679,6 +693,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         }
         let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
         let is_codex = target.provider == crate::codex::PROVIDER_ID;
+        let is_claude = target.provider == crate::anthropic::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
             Some(u) => u,
             None => { last_err = format!("Provider '{}' has no baseUrl (executor khusus belum terport / node belum dibuat)", target.provider); attempts.push(last_err.clone()); continue; }
@@ -700,6 +715,12 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
 
         for conn0 in &conns {
             let mut conn = conn0.clone();
+            if is_claude {
+                match crate::anthropic::ensure_fresh(&state.db, &state.client, &conn, false).await {
+                    Ok(c) => conn = c,
+                    Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
+                }
+            }
             if is_codex {
                 match crate::codex::ensure_fresh(&state.db, &state.client, &conn, false).await {
                     Ok(c) => conn = c,
@@ -725,7 +746,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 attempt += 1;
                 inflight_inc(&state, conn["id"].as_str().unwrap_or(""));
                 let proxy_client = client_for_conn(&state, &conn);
-                let rb = build_request(&proxy_client, &up, &target.provider, &target.upstream_model, &req, &conn, stream);
+                let (rb, cloak_map) = build_request(&proxy_client, &up, &target.provider, &target.upstream_model, &req, &conn, stream);
                 let mut resp = match rb.send().await {
                     Ok(r) => r,
                     Err(e) => { inflight_dec(&state, conn["id"].as_str().unwrap_or("")); health_fail(&state, conn["id"].as_str().unwrap_or("")); last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); break 'attempt_loop; }
@@ -735,8 +756,10 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 if !status.is_success() {
                     health_fail(&state, conn["id"].as_str().unwrap_or(""));
                     // Mistral/Codex: 401 -> paksa refresh sekali lalu retry koneksi yang sama
-                    if (is_mistral || is_codex) && status.as_u16() == 401 && attempt == 1 {
-                        let refreshed = if is_codex {
+                    if (is_mistral || is_codex || is_claude) && status.as_u16() == 401 && attempt == 1 {
+                        let refreshed = if is_claude {
+                            crate::anthropic::ensure_fresh(&state.db, &state.client, &conn, true).await
+                        } else if is_codex {
                             crate::codex::ensure_fresh(&state.db, &state.client, &conn, true).await
                         } else {
                             crate::mistral::ensure_fresh(&state.db, &state.client, &conn, true).await
@@ -776,7 +799,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                         }
                     };
                     let mut translated = match up.format.as_str() {
-                        "claude" => translate::claude_to_openai(&v, &requested),
+                        "claude" => translate::claude_to_openai_with_map(&v, &requested, cloak_map.as_ref()),
                         "gemini" => translate::gemini_to_openai(&v, &requested),
                         _ => { let mut x = v.clone(); x["model"] = json!(requested); x }
                     };
@@ -820,9 +843,9 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                         last_err = msg; attempts.push(last_err.clone());
                         break 'attempt_loop;
                     }
-                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint, prefix);
+                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint, prefix, cloak_map);
                 } else {
-                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint, vec![]);
+                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint, vec![], cloak_map);
                 }
             }
         }
@@ -850,6 +873,7 @@ fn stream_response(
     request_id: &str,
     endpoint: &str,
     prefix: Vec<u8>,
+    tool_name_map: Option<std::collections::HashMap<String, String>>,
 ) -> Response {
     struct S {
         stream: futures_util::stream::BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
@@ -861,6 +885,10 @@ fn stream_response(
         ip: String,
         pending: Option<bytes::Bytes>,
         codex: crate::codex::RespStreamState,
+        tool_blocks: std::collections::HashMap<i64, usize>,
+        tool_count: usize,
+        claude_stop: Option<String>,
+        name_map: Option<std::collections::HashMap<String, String>>,
         fmt: String,
         model: String,
         id: String,
@@ -898,6 +926,10 @@ fn stream_response(
         ip: caller.ip.clone().unwrap_or_default(),
         pending: if prefix.is_empty() { None } else { Some(bytes::Bytes::from(prefix)) },
         codex: crate::codex::RespStreamState::default(),
+        tool_blocks: std::collections::HashMap::new(),
+        tool_count: 0,
+        claude_stop: None,
+        name_map: tool_name_map,
         fmt: up.format.clone(),
         model: requested.to_string(),
         id: request_id.to_string(),
@@ -952,8 +984,38 @@ fn stream_response(
                     if payload == "[DONE]" { st.saw_done = true; continue; }
                     let Ok(parsed) = serde_json::from_str::<Value>(payload) else { continue };
                     if st.fmt == "claude" {
-                        if parsed["type"] == "message_stop" {
-                            out.extend_from_slice(format!("data: {}\n\n", translate::openai_chunk_done(&st.model, &st.id)).as_bytes());
+                        let ety = parsed["type"].as_str().unwrap_or("");
+                        if ety == "message_delta" {
+                            if let Some(sr) = parsed["delta"]["stop_reason"].as_str() {
+                                st.claude_stop = Some(sr.to_string());
+                            }
+                        } else if ety == "content_block_start" && parsed["content_block"]["type"] == "tool_use" {
+                            let bidx = parsed["index"].as_i64().unwrap_or(0);
+                            let idx = st.tool_count; st.tool_count += 1;
+                            st.tool_blocks.insert(bidx, idx);
+                            let cb = &parsed["content_block"];
+                            let nm = crate::anthropic::decloak_name(cb["name"].as_str().unwrap_or(""), st.name_map.as_ref());
+                            let ch = json!({"id": st.id, "object":"chat.completion.chunk", "model": st.model, "choices":[{"index":0,"delta":{"tool_calls":[{"index":idx,"id":cb["id"].as_str().unwrap_or(""),"type":"function","function":{"name":nm,"arguments":""}}]},"finish_reason":null}]});
+                            out.extend_from_slice(format!("data: {}\n\n", ch).as_bytes());
+                        } else if ety == "content_block_delta" && parsed["delta"]["type"] == "input_json_delta" {
+                            let bidx = parsed["index"].as_i64().unwrap_or(0);
+                            let idx = st.tool_blocks.get(&bidx).copied().unwrap_or_else(|| st.tool_count.saturating_sub(1));
+                            let partial = parsed["delta"]["partial_json"].as_str().unwrap_or("");
+                            if !partial.is_empty() {
+                                let ch = json!({"id": st.id, "object":"chat.completion.chunk", "model": st.model, "choices":[{"index":0,"delta":{"tool_calls":[{"index":idx,"function":{"arguments":partial}}]},"finish_reason":null}]});
+                                out.extend_from_slice(format!("data: {}\n\n", ch).as_bytes());
+                            }
+                        } else if ety == "message_stop" {
+                            let finish = if st.tool_count > 0 { "tool_calls" } else {
+                                match st.claude_stop.as_deref() {
+                                    Some("max_tokens") => "length",
+                                    Some("tool_use") => "tool_calls",
+                                    _ => "stop",
+                                }
+                            };
+                            let done_ch = json!({"id": st.id, "object":"chat.completion.chunk", "model": st.model, "choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                            out.extend_from_slice(format!("data: {}\n\n", done_ch).as_bytes());
+                            out.extend_from_slice(b"data: [DONE]\n\n");
                             st.done = true;
                             st.saw_done = true;
                         } else if let Some(c) = translate::claude_stream_chunk(&parsed, &st.model, &st.id) {

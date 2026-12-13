@@ -39,18 +39,57 @@ pub fn openai_to_claude(req: &Value, model: &str) -> Value {
             _ => out.push(json!({"role":"user","content":text_of(&m["content"])})),
         }
     }
-    json!({
+    let mut body = json!({
         "model": model,
         "system": system,
         "messages": out,
         "max_tokens": req["max_tokens"].as_i64().or_else(|| req["max_completion_tokens"].as_i64()).unwrap_or(4096),
         "temperature": req["temperature"],
         "stream": req["stream"].as_bool().unwrap_or(false),
-    })
+    });
+    // Tools: function -> {name, description, input_schema}; server tools (type!=function) diteruskan utuh
+    if let Some(tools) = req["tools"].as_array() {
+        let mut mapped: Vec<Value> = vec![];
+        for tool in tools {
+            let ty = tool["type"].as_str().unwrap_or("");
+            if ty != "function" && !ty.is_empty() && tool["function"].is_null() {
+                mapped.push(tool.clone());
+                continue;
+            }
+            let fnobj = &tool["function"];
+            let name = tool["name"].as_str().or_else(|| fnobj["name"].as_str()).unwrap_or("");
+            if name.is_empty() { continue; }
+            let desc = tool["description"].as_str().or_else(|| fnobj["description"].as_str()).unwrap_or("");
+            let params = if tool["parameters"].is_object() { tool["parameters"].clone() }
+                else if fnobj["parameters"].is_object() { fnobj["parameters"].clone() }
+                else { json!({"type":"object","properties":{}}) };
+            let mut nt = json!({"name": name, "input_schema": params});
+            if !desc.is_empty() { nt["description"] = json!(desc); }
+            mapped.push(nt);
+        }
+        if !mapped.is_empty() { body["tools"] = json!(mapped); }
+    }
+    // tool_choice: auto/none/required/function{name} -> {type:auto|none|any|tool}
+    match &req["tool_choice"] {
+        Value::String(s) if s == "auto" => body["tool_choice"] = json!({"type": "auto"}),
+        Value::String(s) if s == "none" => body["tool_choice"] = json!({"type": "none"}),
+        Value::String(s) if s == "required" => body["tool_choice"] = json!({"type": "any"}),
+        Value::Object(o) if o["type"] == "function" => {
+            let nm = o["function"]["name"].as_str().or_else(|| o["name"].as_str()).unwrap_or("");
+            if !nm.is_empty() { body["tool_choice"] = json!({"type": "tool", "name": nm}); }
+        }
+        Value::Object(_) => body["tool_choice"] = req["tool_choice"].clone(),
+        _ => {}
+    }
+    body
 }
 
 /// Claude Messages response -> OpenAI chat completion
 pub fn claude_to_openai(resp: &Value, model: &str) -> Value {
+    claude_to_openai_with_map(resp, model, None)
+}
+
+pub fn claude_to_openai_with_map(resp: &Value, model: &str, tool_map: Option<&std::collections::HashMap<String, String>>) -> Value {
     let mut text = String::new();
     let mut calls: Vec<Value> = vec![];
     if let Some(blocks) = resp["content"].as_array() {
@@ -59,7 +98,7 @@ pub fn claude_to_openai(resp: &Value, model: &str) -> Value {
                 "text" => text.push_str(b["text"].as_str().unwrap_or("")),
                 "tool_use" => calls.push(json!({
                     "id": b["id"].as_str().unwrap_or(""), "type": "function",
-                    "function": {"name": b["name"].as_str().unwrap_or(""), "arguments": serde_json::to_string(&b["input"]).unwrap_or_else(|_| "{}".into())}
+                    "function": {"name": crate::anthropic::decloak_name(b["name"].as_str().unwrap_or(""), tool_map), "arguments": serde_json::to_string(&b["input"]).unwrap_or_else(|_| "{}".into())}
                 })),
                 _ => {}
             }

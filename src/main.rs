@@ -1,6 +1,7 @@
 mod chat;
 mod dashboard;
 mod db;
+mod anthropic;
 mod codex;
 mod mistral;
 mod registry;
@@ -74,6 +75,21 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Listener callback Anthropic di port 8080 (redirect default web upstream)
+    let anth_state = state.clone();
+    tokio::spawn(async move {
+        let anth_app = Router::new()
+            .route("/callback", get(dashboard::anthropic_callback))
+            .with_state(anth_state);
+        match tokio::net::TcpListener::bind(("127.0.0.1", anthropic::CALLBACK_PORT)).await {
+            Ok(l) => {
+                eprintln!("anthropic OIDC callback listener on http://127.0.0.1:{}/callback", anthropic::CALLBACK_PORT);
+                let _ = axum::serve(l, anth_app).await;
+            }
+            Err(e) => eprintln!("anthropic callback listener unavailable ({e}); paste-callback flow tetap tersedia"),
+        }
+    });
+
     let app = Router::new()
         // OpenAI-compatible API
         .route("/v1/chat/completions", post(chat::chat_completions))
@@ -118,6 +134,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/oauth/codex/exchange", post(dashboard::codex_exchange_paste))
         .route("/api/connections/{id}/codex/refresh", post(dashboard::codex_refresh_conn))
         .route("/oauth/codex/callback", get(dashboard::codex_callback))
+        .route("/api/oauth/anthropic/auth-url", get(dashboard::anthropic_auth_url))
+        .route("/api/oauth/anthropic/exchange", post(dashboard::anthropic_exchange_paste))
+        .route("/api/connections/{id}/anthropic/refresh", post(dashboard::anthropic_refresh_conn))
+        .route("/oauth/anthropic/callback", get(dashboard::anthropic_callback))
         .route("/api/oauth/mistral/device-code", get(dashboard::mistral_device_code))
         .route("/api/oauth/mistral/poll", post(dashboard::mistral_poll))
         .route("/api/connections/{id}/mistral/refresh", post(dashboard::mistral_refresh_conn))
