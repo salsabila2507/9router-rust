@@ -228,6 +228,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
         <div class="field"><label>Provider</label><select id="connProvider"></select></div>
         <div class="field"><label>Nama koneksi</label><input id="connName" placeholder="mis. akun utama"></div>
         <div class="field"><label>API key</label><input id="connKey" placeholder="tempel API key" size="32"></div>
+        <div class="field"><label>Custom headers (JSON, opsional)</label><input id="connHeaders" placeholder='{"User-Agent":"…"}' size="26"></div>
         <button onclick="addConn()">Simpan koneksi</button>
       </div>
       <h3>Koneksi tersimpan</h3>
@@ -377,6 +378,9 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <div id="injSysWrap"><label>Isi system prompt</label><br><textarea id="injContent" rows="4" style="width:100%" placeholder="Kamu adalah…"></textarea></div>
       <div id="injChatWrap" class="hidden"><label>Chat script (JSON)</label><br><textarea id="injTurns" rows="4" style="width:100%" placeholder='[{"role":"user","content":"halo"},{"role":"assistant","content":"halo juga"}]'></textarea></div>
       <button onclick="addInj()" style="margin-top:8px">Simpan injection</button>
+      <h3>Template bawaan</h3>
+      <p class="hint">Klik Pakai untuk mengisi form di atas — kamu tetap yang menentukan targetnya lalu klik Simpan.</p>
+      <div id="templatesWrap" class="empty">Memuat template…</div>
       <div id="injWrap" class="empty">Belum ada injection.</div>
     </section>
 
@@ -397,8 +401,29 @@ canvas#usageChart{width:100%;height:185px;display:block}
         <button class="secondary" onclick="loadSettings(true)">Muat ulang</button>
         <button class="secondary" onclick="formatSettings()">Rapikan JSON</button>
       </div>
+      <h3>Backup &amp; restore</h3>
+      <p class="hint">Ekspor berisi semua koneksi, custom provider, combo, API key, injection, dan settings. <b>Anggap file backup sebagai rahasia</b> — ia memuat kredensial.</p>
+      <div class="formrow"><button class="blue" onclick="exportBackup()">⬇ Ekspor backup (JSON)</button></div>
+      <div class="field"><label>Tempel backup untuk impor</label><textarea id="backupJson" rows="6" style="width:100%;font-family:'JetBrains Mono',monospace;font-size:12px" placeholder='{ "version": 1, … }'></textarea></div>
+      <button class="danger" onclick="importBackup()" style="margin-top:8px">Impor backup (timpa yang sama id-nya)</button>
     </section>
   </main>
+</div>
+
+<!-- modal edit model override -->
+<div id="modelEditModal" class="modalBk hidden" onclick="if(event.target===this)this.classList.add('hidden')">
+  <div class="modal" style="width:min(480px,96vw)">
+    <h2 style="margin-top:0">Edit model</h2>
+    <p class="hint" id="meTitle">model</p>
+    <div class="field"><label>Context window (token, 0 = hapus)</label><input id="meContext" type="number" placeholder="cth 200000" style="width:100%"></div>
+    <div class="field"><label>Max output (token, 0 = hapus)</label><input id="meMax" type="number" placeholder="cth 32000" style="width:100%"></div>
+    <p class="hint">Nilai ini tampil di <code>/v1/models</code> sebagai <code>context_length</code> &amp; <code>max_completion_tokens</code>.</p>
+    <div class="formrow">
+      <button onclick="saveModelOverride()">Simpan</button>
+      <button class="secondary" onclick="clearModelOverride()">Hapus override</button>
+      <button class="danger" onclick="document.getElementById('modelEditModal').classList.add('hidden')">Batal</button>
+    </div>
+  </div>
 </div>
 
 <!-- modal semua model per provider -->
@@ -481,7 +506,7 @@ async function loadAll(){
   ]);
   S.providers = p.providers || []; S.connections = c.connections || []; S.nodes = n.nodes || [];
   S.combos = cb.combos || []; S.keys = k.apiKeys || []; S.injections = inj.injections || []; S.usage = u; S.models = ms.models || [];
-  fillProviderSelect(); fillPlaygroundSelect(); renderOverview(); renderProviders(); renderConns(); renderNodes(); renderCombos(); renderKeys(); renderInjections(); renderUsage(); renderModels();
+  fillProviderSelect(); fillPlaygroundSelect(); loadTemplates(); renderOverview(); renderProviders(); renderConns(); renderNodes(); renderCombos(); renderKeys(); renderInjections(); renderUsage(); renderModels();
 }
 
 function statCard(n, l, i){ return `<div class="stat" style="background:${STATCOL[(i||0)%STATCOL.length]}"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`; }
@@ -627,6 +652,8 @@ function renderConns(){
 }
 async function addConn(){
   const body = {provider: $('connProvider').value, authType:'apikey', name: $('connName').value, data:{apiKey: $('connKey').value}};
+  const hdrTxt = $('connHeaders').value.trim();
+  if(hdrTxt){ try { body.data.customHeaders = JSON.parse(hdrTxt); } catch(e){ toast('Custom headers harus JSON valid, contoh: {"User-Agent":"…"}', false); return; } }
   if(!body.provider || !body.data.apiKey){ toast('Pilih provider dan isi API key', false); return; }
   const r = await api('/api/connections', {method:'POST', body: JSON.stringify(body)});
   if(r.connection){ toast('Koneksi tersimpan'); $('connKey').value=''; await loadAll(); }
@@ -694,7 +721,7 @@ function renderModels(){
   w.innerHTML = [...groups.entries()].map(([owner, ms]) => `
     <h3 style="margin-top:18px">${esc(owner)} <span class="badge">${ms.length} model</span></h3>
     <table><thead><tr><th>Model ID</th><th>Hasil tes</th><th></th></tr></thead><tbody>${
-      ms.map(m => `<tr><td><code>${esc(m.id)}</code></td><td>${resultBadge(m.id)}</td><td style="text-align:right;white-space:nowrap"><button class="small pink" onclick="quickTest('${esc(m.id)}', this)">⚡ Tes</button> <button class="small mint" onclick="gotoPlayground('${esc(m.id)}')">▶ Playground</button></td></tr>`).join('')
+      ms.map(m => `<tr><td><code>${esc(m.id)}</code></td><td>${resultBadge(m.id)}</td><td style="text-align:right;white-space:nowrap"><button class="small pink" onclick="quickTest('${esc(m.id)}', this)">⚡ Tes</button> <button class="small mint" onclick="gotoPlayground('${esc(m.id)}')">▶ Playground</button> <button class="small secondary" onclick="openModelEdit('${esc(m.id)}')">Edit</button></td></tr>`).join('')
     }</tbody></table>`).join('');
   renderLeaderboard();
 }
@@ -771,6 +798,32 @@ function renderLeaderboard(){
     <table><thead><tr><th>#</th><th>Model</th><th>Provider</th><th>Latensi</th><th>Status</th></tr></thead><tbody>${
       rows.map((r,i) => `<tr><td><span class="badge" style="background:${medal[i]||'#fff'};font-size:13px">#${i+1}</span></td><td><code>${esc(r.id)}</code></td><td>${esc(r.owner)}</td><td><b>${fmtDur(r.ms)}</b></td><td>${r.ok ? '<span class="badge on">OK</span>' : '<span class="badge off">gagal</span> <span class="hint">'+esc(r.error||'')+'</span>'}</td></tr>`).join('')
     }</tbody></table></div>`;
+}
+
+/* ---------- model overrides ---------- */
+let meCurrent = '';
+async function openModelEdit(model){
+  meCurrent = model;
+  $('meTitle').textContent = model;
+  const r = await api('/api/model-overrides');
+  const ov = (r.overrides || []).find(o => o.model === model);
+  $('meContext').value = ov?.data?.contextWindow || '';
+  $('meMax').value = ov?.data?.maxOutput || '';
+  $('modelEditModal').classList.remove('hidden');
+}
+async function saveModelOverride(){
+  const body = {model: meCurrent};
+  const c = parseInt($('meContext').value, 10), m = parseInt($('meMax').value, 10);
+  if(c > 0) body.contextWindow = c;
+  if(m > 0) body.maxOutput = m;
+  const r = await api('/api/model-overrides', {method:'PUT', body: JSON.stringify(body)});
+  if(r.ok !== false){ $('modelEditModal').classList.add('hidden'); toast('Override model tersimpan — cek di /v1/models'); await loadAll(); }
+  else toast(r.error || 'Gagal menyimpan', false);
+}
+async function clearModelOverride(){
+  const r = await api('/api/model-overrides?model=' + encodeURIComponent(meCurrent), {method:'DELETE'});
+  $('modelEditModal').classList.add('hidden');
+  toast('Override dihapus'); await loadAll();
 }
 
 /* ---------- playground ---------- */
@@ -955,6 +1008,24 @@ async function toggleInjection(id, val){
   if(!r.error){ toast(val ? 'Injection diaktifkan' : 'Injection dinonaktifkan'); await loadAll(); }
   else { toast(r.error || 'Gagal', false); await loadAll(); }
 }
+async function loadTemplates(){
+  const r = await api('/api/prompt-templates');
+  const w = $('templatesWrap'); if(!w) return;
+  const list = r.templates || [];
+  if(!list.length){ w.className='empty'; w.textContent='Tidak ada template.'; return; }
+  w.className='';
+  w.innerHTML = list.map((tpl,i) => `<div class="mrow"><span class="mid"><b>${esc(tpl.name)}</b> <span class="badge">bawaan</span> <span class="hint">${esc(tpl.mode||'system')}</span></span><button class="small mint" onclick="applyTemplate(${i})">Pakai</button></div>`).join('');
+  S.templates = list;
+}
+function applyTemplate(i){
+  const tpl = (S.templates || [])[i]; if(!tpl) return;
+  $('injMode').value = tpl.mode || 'system'; injModeChanged();
+  if(tpl.position) $('injPos').value = tpl.position;
+  if(tpl.mode === 'chat'){ $('injTurns').value = JSON.stringify(tpl.turns || [], null, 1); }
+  else { $('injContent').value = tpl.content || ''; }
+  toast('Template "' + tpl.name + '" dimuat ke form — pilih target lalu Simpan');
+  window.scrollTo({top: document.getElementById('sec-inject').offsetTop, behavior:'smooth'});
+}
 async function addInj(){
   let turns = [];
   if($('injMode').value === 'chat'){
@@ -972,11 +1043,15 @@ function renderUsage(){
   const u = S.usage || {};
   $('usageStats').innerHTML = statCard(u.totalRequests ?? 0, 'TOTAL REQUEST', 0) + statCard(Number(u.totalTokens ?? 0).toLocaleString('id-ID'), 'TOTAL TOKEN', 1);
   const rec = u.recent || [];
-  $('usageTable').innerHTML = rec.length
+  const bp = u.byProvider || [];
+  const bpHtml = bp.length ? `<h3>Per provider</h3><table><thead><tr><th>Provider</th><th>Request</th><th>Token</th><th>Rata-rata respons</th></tr></thead><tbody>${
+      bp.map(b => `<tr><td><b>${esc(b.provider||'-')}</b></td><td>${b.requests}</td><td>${Number(b.tokens).toLocaleString('id-ID')}</td><td>${b.avgLatencyMs ? Math.round(b.avgLatencyMs) + ' ms' : '—'}</td></tr>`).join('')
+    }</tbody></table>` : '';
+  $('usageTable').innerHTML = bpHtml + (rec.length
     ? `<table><thead><tr><th>Waktu</th><th>Provider</th><th>Model</th><th>Prompt</th><th>Completion</th><th>Status</th></tr></thead><tbody>${
       rec.map(r => `<tr><td>${esc(r.timestamp)}</td><td>${esc(r.provider||'')}</td><td>${esc(r.model||'')}</td><td>${r.promptTokens||0}</td><td>${r.completionTokens||0}</td><td><span class="badge ${String(r.status).startsWith('ok')?'on':'off'}">${esc(r.status||'')}</span></td></tr>`).join('')
     }</tbody></table>`
-    : '<div class="empty">Belum ada usage tercatat.</div>';
+    : '<div class="empty">Belum ada usage tercatat.</div>');
 }
 
 /* ---------- settings ---------- */
@@ -998,6 +1073,27 @@ async function saveSettings(){
   const r = await api('/api/settings', {method:'PUT', body: JSON.stringify({settings: parsed})});
   if(r.ok !== false){ toast('Settings tersimpan'); S.settings = parsed; }
   else toast(r.error || 'Gagal menyimpan', false);
+}
+
+async function exportBackup(){
+  const r = await fetch('/api/backup', {headers:{Authorization:'Bearer '+TOK}});
+  if(!r.ok){ toast('Gagal mengekspor backup (HTTP ' + r.status + ')', false); return; }
+  const blob = await r.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = '9router-rust-backup.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('Backup terunduh — simpan baik-baik, isinya rahasia');
+}
+async function importBackup(){
+  let parsed;
+  try{ parsed = JSON.parse($('backupJson').value || '{}'); }
+  catch(e){ toast('JSON backup tidak valid: ' + e.message, false); return; }
+  if(!confirm('Impor backup ini? Data dengan id yang sama akan ditimpa.')) return;
+  const r = await api('/api/backup/import', {method:'POST', body: JSON.stringify({backup: parsed})});
+  if(r.ok){ toast('Impor selesai: ' + JSON.stringify(r.imported)); await loadAll(); }
+  else toast(r.error || 'Gagal impor', false);
 }
 
 /* ---------- hapus generik ---------- */

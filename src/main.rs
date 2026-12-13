@@ -29,6 +29,7 @@ async fn main() -> anyhow::Result<()> {
         limiter: Arc::new(Mutex::new(HashMap::new())),
         model_cache: Arc::new(Mutex::new(HashMap::new())),
         pkce_sessions: Arc::new(Mutex::new(HashMap::new())),
+        model_rate: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Listener callback OIDC loopback (port 8766): menerima redirect browser
@@ -71,6 +72,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/usage", get(dashboard::usage))
         .route("/api/test-connection", post(dashboard::test_connection))
         .route("/api/models", get(dashboard::list_models_dashboard))
+        .route("/api/model-overrides", get(dashboard::list_model_overrides).put(dashboard::put_model_override).delete(dashboard::delete_model_override))
+        .route("/api/backup", get(dashboard::export_backup))
+        .route("/api/backup/import", post(dashboard::import_backup))
+        .route("/api/prompt-templates", get(dashboard::prompt_templates))
         .route("/api/test-chat", post(dashboard::test_chat))
         .route("/oauth/mistral/callback", get(dashboard::mistral_callback))
         .route("/api/oauth/mistral/auth-url", get(dashboard::mistral_auth_url))

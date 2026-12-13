@@ -413,6 +413,7 @@ pub async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if !authed(&headers) { return deny(); }
     let mut out = s.db.usage_summary();
     out["recent"] = json!(s.db.recent_usage(50));
+    out["byProvider"] = json!(s.db.usage_by_provider());
     (StatusCode::OK, Json(out)).into_response()
 }
 
@@ -484,4 +485,73 @@ pub async fn test_chat(State(s): State<AppState>, headers: HeaderMap, Json(body)
         return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "messages kosong"}}))).into_response();
     }
     crate::chat::run_test_chat(s, body).await
+}
+
+/// GET /api/model-overrides
+pub async fn list_model_overrides(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    (StatusCode::OK, Json(json!({"overrides": s.db.list_model_overrides()}))).into_response()
+}
+
+/// PUT /api/model-overrides {model, contextWindow?, maxOutput?, capabilities?}
+pub async fn put_model_override(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let model = body["model"].as_str().unwrap_or("").trim().to_string();
+    if model.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "model wajib"}))).into_response();
+    }
+    let mut data = json!({});
+    if let Some(v) = body["contextWindow"].as_i64().filter(|x| *x > 0) { data["contextWindow"] = json!(v); }
+    if let Some(v) = body["maxOutput"].as_i64().filter(|x| *x > 0) { data["maxOutput"] = json!(v); }
+    if let Some(c) = body.get("capabilities") { data["capabilities"] = c.clone(); }
+    match s.db.upsert_model_override(&model, &data) {
+        Ok(_) => (StatusCode::OK, Json(json!({"ok": true, "model": model, "data": data}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// DELETE /api/model-overrides?model=<id>
+pub async fn delete_model_override(State(s): State<AppState>, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let model = q.get("model").map(|x| x.as_str()).unwrap_or("");
+    if model.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "param model wajib"}))).into_response();
+    }
+    let _ = s.db.delete_model_override(model);
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+/// GET /api/backup — ekspor penuh (pemilik dashboard saja; memuat kredensial tersimpan).
+pub async fn export_backup(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    (StatusCode::OK, Json(s.db.export_backup())).into_response()
+}
+
+/// POST /api/backup/import — impor backup (upsert; API key hanya ditambah bila belum ada).
+pub async fn import_backup(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let data = if body.get("backup").map(|v| v.is_object()).unwrap_or(false) { body["backup"].clone() } else { body.clone() };
+    match s.db.import_backup(&data) {
+        Ok(counts) => (StatusCode::OK, Json(json!({"ok": true, "imported": counts}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// GET /api/prompt-templates — template bawaan (mekanisme port dari upstream;
+/// isi template jailbreak upstream TIDAK disalin — diganti template netral).
+pub async fn prompt_templates(headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    let templates = json!([
+        {"id":"tpl-coding-assistant","name":"Asisten Coding Singkat","mode":"system","position":"prepend","builtin":true,
+         "content":"Kamu asisten coding yang praktis. Jawab ringkas dan langsung ke solusi, berikan kode lengkap yang bisa dijalankan, jelaskan poin penting dalam bullet singkat, tanpa basa-basi."},
+        {"id":"tpl-explainer","name":"Penjelasan Sederhana","mode":"system","position":"prepend","builtin":true,
+         "content":"Jelaskan dengan bahasa sederhana dan contoh sehari-hari. Pecah penjelasan jadi langkah kecil. Hindari jargon tanpa penjelasan."},
+        {"id":"tpl-translator","name":"Penerjemah Setia","mode":"system","position":"prepend","builtin":true,
+         "content":"Terjemahkan teks pengguna secara setia dan natural. Pertahankan format, nama, dan istilah teknis. Hanya kembalikan hasil terjemahan."},
+        {"id":"tpl-summarizer","name":"Perangkum Artikel","mode":"system","position":"append","builtin":true,
+         "content":"Ringkas teks menjadi poin-poin penting dalam Bahasa Indonesia. Dahulukan fakta utama, angka, dan kesimpulan. Maksimal 10 bullet."},
+        {"id":"tpl-chat-starter","name":"Pembuka Percakapan Ramah","mode":"chat","position":"prepend","builtin":true,
+         "turns":[{"role":"user","content":"Halo, aku lagi belajar."},{"role":"assistant","content":"Halo juga! Senang membantu. Kamu mau belajar apa hari ini?"}]},
+    ]);
+    (StatusCode::OK, Json(json!({"templates": templates}))).into_response()
 }

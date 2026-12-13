@@ -34,9 +34,12 @@ impl Db {
              CREATE TABLE IF NOT EXISTS kv(scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,key));
              CREATE TABLE IF NOT EXISTS usageHistory(id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT, endpoint TEXT, promptTokens INTEGER DEFAULT 0, completionTokens INTEGER DEFAULT 0, cost REAL DEFAULT 0, status TEXT, tokens TEXT, meta TEXT, requestId TEXT);
              CREATE TABLE IF NOT EXISTS promptInjections(id TEXT PRIMARY KEY, targetType TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'prepend', position TEXT NOT NULL DEFAULT 'prepend', content TEXT NOT NULL DEFAULT '', turns TEXT, enabled INTEGER DEFAULT 1, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS modelOverrides(model TEXT PRIMARY KEY, data TEXT NOT NULL, updatedAt TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_pc_provider ON providerConnections(provider,isActive);
              CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC);",
         )?;
+        // migrasi aditif: kolom latensi usage (abaikan bila sudah ada)
+        let _ = c.execute("ALTER TABLE usageHistory ADD COLUMN latencyMs INTEGER DEFAULT 0", []);
         Ok(())
     }
 
@@ -221,9 +224,108 @@ impl Db {
 
     // ---------- usage ----------
     pub fn log_usage(&self, provider: &str, model: &str, conn: &str, api_key: &str, endpoint: &str, pt: i64, ct: i64, status: &str, req_id: &str) {
+        self.log_usage_latency(provider, model, conn, api_key, endpoint, pt, ct, status, req_id, 0);
+    }
+    pub fn log_usage_latency(&self, provider: &str, model: &str, conn: &str, api_key: &str, endpoint: &str, pt: i64, ct: i64, status: &str, req_id: &str, latency_ms: i64) {
         let _ = self.0.lock().unwrap().execute(
-            "INSERT INTO usageHistory(timestamp,provider,model,connectionId,apiKey,endpoint,promptTokens,completionTokens,status,requestId) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![now_iso(), provider, model, conn, api_key, endpoint, pt, ct, status, req_id]);
+            "INSERT INTO usageHistory(timestamp,provider,model,connectionId,apiKey,endpoint,promptTokens,completionTokens,status,requestId,latencyMs) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![now_iso(), provider, model, conn, api_key, endpoint, pt, ct, status, req_id, latency_ms.max(0)]);
+    }
+    pub fn usage_by_provider(&self) -> Vec<Value> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT provider, COUNT(*) AS reqs, COALESCE(SUM(promptTokens+completionTokens),0) AS toks, COALESCE(AVG(latencyMs),0) AS avg_ms FROM usageHistory GROUP BY provider ORDER BY toks DESC").unwrap();
+        st.query_map([], |r| Ok(json!({
+            "provider": r.get::<_,Option<String>>(0)?, "requests": r.get::<_,i64>(1)?,
+            "tokens": r.get::<_,i64>(2)?, "avgLatencyMs": (r.get::<_,f64>(3)?).round() as i64,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    }
+    // ---------- model overrides ----------
+    pub fn list_model_overrides(&self) -> Vec<Value> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT model,data,updatedAt FROM modelOverrides ORDER BY model").unwrap();
+        st.query_map([], |r| Ok(json!({
+            "model": r.get::<_,String>(0)?,
+            "data": serde_json::from_str::<Value>(&r.get::<_,String>(1)?).unwrap_or(json!({})),
+            "updatedAt": r.get::<_,String>(2)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    }
+    pub fn get_model_overrides(&self) -> std::collections::HashMap<String, Value> {
+        self.list_model_overrides().into_iter()
+            .map(|v| (v["model"].as_str().unwrap_or("").to_string(), v["data"].clone())).collect()
+    }
+    pub fn upsert_model_override(&self, model: &str, data: &Value) -> anyhow::Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO modelOverrides(model,data,updatedAt) VALUES(?1,?2,?3) ON CONFLICT(model) DO UPDATE SET data=excluded.data, updatedAt=excluded.updatedAt",
+            params![model, serde_json::to_string(data)?, now_iso()])?;
+        Ok(())
+    }
+    pub fn delete_model_override(&self, model: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM modelOverrides WHERE model=?1", params![model])?;
+        Ok(())
+    }
+    // ---------- backup ----------
+    pub fn export_backup(&self) -> Value {
+        json!({
+            "version": 1,
+            "exportedAt": now_iso(),
+            "settings": self.get_settings(),
+            "connections": self.list_connections(None),
+            "nodes": self.list_nodes(),
+            "combos": self.list_combos(),
+            "apiKeys": self.list_api_keys(),
+            "injections": self.list_injections(),
+            "modelOverrides": self.list_model_overrides(),
+        })
+    }
+    pub fn import_backup(&self, b: &Value) -> anyhow::Result<Value> {
+        let mut counts = json!({});
+        if let Some(s) = b.get("settings") { self.put_settings(s)?; }
+        let mut n = 0;
+        if let Some(arr) = b["connections"].as_array() {
+            for c in arr { if self.upsert_connection(c["id"].as_str().unwrap_or(""), c).is_ok() { n += 1; } }
+        }
+        counts["connections"] = json!(n);
+        let mut n = 0;
+        if let Some(arr) = b["nodes"].as_array() {
+            for c in arr { if self.upsert_node(c["id"].as_str().unwrap_or(""), c).is_ok() { n += 1; } }
+        }
+        counts["nodes"] = json!(n);
+        let mut n = 0;
+        if let Some(arr) = b["combos"].as_array() {
+            for c in arr { if self.upsert_combo(c).is_ok() { n += 1; } }
+        }
+        counts["combos"] = json!(n);
+        let mut n = 0;
+        if let Some(arr) = b["injections"].as_array() {
+            for c in arr { if self.upsert_injection(c).is_ok() { n += 1; } }
+        }
+        counts["injections"] = json!(n);
+        let mut n = 0;
+        if let Some(arr) = b["modelOverrides"].as_array() {
+            for c in arr {
+                let m = c["model"].as_str().unwrap_or("");
+                if !m.is_empty() && self.upsert_model_override(m, &c["data"]).is_ok() { n += 1; }
+            }
+        }
+        counts["modelOverrides"] = json!(n);
+        // apiKeys: impor hanya bila key belum ada (hindari reset key yang sedang dipakai)
+        let mut n = 0;
+        if let Some(arr) = b["apiKeys"].as_array() {
+            for k in arr {
+                if let Some(key) = k["key"].as_str() {
+                    if self.find_api_key(key).is_none() {
+                        let id = k["id"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(new_id);
+                        let _ = self.0.lock().unwrap().execute(
+                            "INSERT OR IGNORE INTO apiKeys(id,key,name,isActive,createdAt,limits,quota,expiresAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                            params![id, key, k["name"].as_str(), k["isActive"].as_i64().unwrap_or(1), k["createdAt"].as_str().unwrap_or(&now_iso()),
+                                k["limits"].to_string(), k["quota"].to_string(), k["expiresAt"].as_str()]);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        counts["apiKeys"] = json!(n);
+        Ok(counts)
     }
     pub fn usage_summary(&self) -> Value {
         let c = self.0.lock().unwrap();

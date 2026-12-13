@@ -19,6 +19,7 @@ pub struct AppState {
     pub limiter: Arc<Mutex<HashMap<String, RateState>>>,
     pub model_cache: Arc<Mutex<HashMap<String, (Instant, Vec<String>)>>>,
     pub pkce_sessions: Arc<Mutex<HashMap<String, crate::mistral::PkceSession>>>,
+    pub model_rate: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
 }
 
 #[derive(Default)]
@@ -311,6 +312,7 @@ fn is_flaky_openai(v: &Value) -> bool {
 }
 
 async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endpoint: &str) -> Response {
+    let started_at = Instant::now();
     let requested = req["model"].as_str().unwrap_or("").to_string();
     if requested.is_empty() {
         release_concurrent(&state, &caller);
@@ -331,6 +333,26 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             last_err = format!("Unknown model '{}': no provider registered for it", target.upstream_model);
             attempts.push(last_err.clone());
             continue;
+        }
+        // Per-model rate limit (khusus custom provider): 120 req/60s per (key,provider,model)
+        // default dari upstream; bisa diatur via settings perModelRateLimit/perModelRateWindowSecs.
+        // Lewat batas -> lewati target ini (failover ke member combo berikutnya).
+        if state.db.get_node(&target.provider).is_some() {
+            let settings = state.db.get_settings();
+            let limit = settings["perModelRateLimit"].as_i64().filter(|v| *v > 0).unwrap_or(120);
+            let window = Duration::from_secs(settings["perModelRateWindowSecs"].as_u64().filter(|v| *v >= 1).unwrap_or(60));
+            let bucket = format!("{}|{}|{}", caller.key_id, target.provider, target.upstream_model);
+            let now = Instant::now();
+            let mut map = state.model_rate.lock().unwrap();
+            let q = map.entry(bucket).or_default();
+            while q.front().map(|x| now.duration_since(*x) > window).unwrap_or(false) { q.pop_front(); }
+            if q.len() as i64 >= limit {
+                last_err = format!("per-model rate limit: {}/{} mencapai {}/{}s", target.provider, target.upstream_model, limit, window.as_secs());
+                attempts.push(last_err.clone());
+                continue;
+            }
+            q.push_back(now);
+            if map.len() > 5000 { map.retain(|_, v| !v.is_empty()); }
         }
         let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
@@ -407,7 +429,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                     }
                     let pt = translated["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
                     let ct = translated["usage"]["completion_tokens"].as_i64().or_else(|| translated["usage"]["output_tokens"].as_i64()).unwrap_or(0);
-                    state.db.log_usage(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id);
+                    state.db.log_usage_latency(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id, started_at.elapsed().as_millis() as i64);
                     release_concurrent(&state, &caller);
                     return (StatusCode::OK, Json(translated)).into_response();
                 } else {
@@ -439,6 +461,7 @@ fn stream_response(
         done: bool,
         released: bool,
         saw_done: bool,
+        started_ms: i64,
         fmt: String,
         model: String,
         id: String,
@@ -462,7 +485,7 @@ fn stream_response(
                     r.concurrent = (r.concurrent - 1).max(0);
                 }
             }
-            st.db.log_usage(&st.provider, &st.model, &st.conn, &st.caller_key, &st.ep, st.pt, st.ct, "ok(stream)", &st.id);
+            st.db.log_usage_latency(&st.provider, &st.model, &st.conn, &st.caller_key, &st.ep, st.pt, st.ct, "ok(stream)", &st.id, (crate::mistral::now_ms() - st.started_ms).max(0));
         }
     }
 
@@ -472,6 +495,7 @@ fn stream_response(
         done: false,
         released: false,
         saw_done: false,
+        started_ms: crate::mistral::now_ms(),
         fmt: up.format.clone(),
         model: requested.to_string(),
         id: request_id.to_string(),
@@ -717,6 +741,22 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
         }
         for m in node["data"]["models"].as_array().cloned().unwrap_or_default() {
             if let Some(mid) = m.as_str().or_else(|| m["id"].as_str()) { push(format!("{pid}/{mid}"), &pid, &mut seen, &mut data); }
+        }
+    }
+    // Terapkan model overrides (context window / max output) dari dashboard.
+    let overrides = state.db.get_model_overrides();
+    if !overrides.is_empty() {
+        for entry in data.iter_mut() {
+            let full = entry["id"].as_str().unwrap_or("").to_string();
+            let bare = full.split_once('/').map(|(_, r)| r.to_string()).unwrap_or_else(|| full.clone());
+            let owned = entry["owned_by"].as_str().unwrap_or("").to_string();
+            let ov = overrides.get(&full)
+                .or_else(|| overrides.get(&bare))
+                .or_else(|| overrides.get(&format!("{owned}/{bare}")));
+            if let Some(o) = ov {
+                if let Some(c) = o["contextWindow"].as_i64().filter(|v| *v > 0) { entry["context_length"] = json!(c); entry["context_window"] = json!(c); }
+                if let Some(m) = o["maxOutput"].as_i64().filter(|v| *v > 0) { entry["max_completion_tokens"] = json!(m); entry["max_output_tokens"] = json!(m); }
+            }
         }
     }
     let _ = SystemTime::now();
