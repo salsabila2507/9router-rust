@@ -28,7 +28,25 @@ async fn main() -> anyhow::Result<()> {
             .build()?,
         limiter: Arc::new(Mutex::new(HashMap::new())),
         model_cache: Arc::new(Mutex::new(HashMap::new())),
+        pkce_sessions: Arc::new(Mutex::new(HashMap::new())),
     };
+
+    // Listener callback OIDC loopback (port 8766): menerima redirect browser
+    // bila user meneruskan port ini (mis. ssh -L 8766:localhost:8766).
+    // Tanpa tunnel pun flow tetap jalan lewat paste-callback di dashboard.
+    let cb_state = state.clone();
+    tokio::spawn(async move {
+        let cb_app = Router::new()
+            .route("/callback", get(dashboard::mistral_callback))
+            .with_state(cb_state);
+        match tokio::net::TcpListener::bind(("127.0.0.1", mistral::CALLBACK_PORT)).await {
+            Ok(l) => {
+                eprintln!("mistral OIDC callback listener on http://127.0.0.1:{}", mistral::CALLBACK_PORT);
+                let _ = axum::serve(l, cb_app).await;
+            }
+            Err(e) => eprintln!("mistral callback listener unavailable ({e}); paste-callback flow tetap tersedia"),
+        }
+    });
 
     let app = Router::new()
         // OpenAI-compatible API
@@ -52,6 +70,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/settings", get(dashboard::get_settings).put(dashboard::put_settings))
         .route("/api/usage", get(dashboard::usage))
         .route("/api/test-connection", post(dashboard::test_connection))
+        .route("/oauth/mistral/callback", get(dashboard::mistral_callback))
+        .route("/api/oauth/mistral/auth-url", get(dashboard::mistral_auth_url))
+        .route("/api/oauth/mistral/exchange", post(dashboard::mistral_exchange_paste))
         .route("/api/oauth/mistral/device-code", get(dashboard::mistral_device_code))
         .route("/api/oauth/mistral/poll", post(dashboard::mistral_poll))
         .route("/api/connections/{id}/mistral/refresh", post(dashboard::mistral_refresh_conn))

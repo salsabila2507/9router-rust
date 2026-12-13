@@ -93,6 +93,133 @@ fn masked_conn(s: &AppState, id: &str) -> Value {
     }
 }
 
+/// Buat/update koneksi mistral-oauth dari token segar (dipakai device poll & auth-code).
+/// Dedupe per organisasi: koneksi dengan org yang sama diperbarui, bukan diduplikasi.
+async fn create_mistral_connection(s: &AppState, tokens: crate::mistral::Tokens, name: Option<String>) -> Result<Value, String> {
+    // tenant discovery best-effort: gagal -> kosong, login tetap sukses
+    let (org, ws) = crate::mistral::discover_tenant(&s.client, &tokens).await;
+    let data_plain = crate::mistral::map_tokens(&tokens, &org, &ws, crate::mistral::now_ms());
+    let email = data_plain["providerSpecificData"]["email"].as_str().unwrap_or("").to_string();
+    let name = name.filter(|x| !x.is_empty())
+        .unwrap_or_else(|| if !email.is_empty() { email.clone() } else { "Mistral Vibe".to_string() });
+    let mut id = new_id();
+    for existing in s.db.list_connections(Some(crate::mistral::PROVIDER_ID)) {
+        let psd = existing["data"]["providerSpecificData"].clone();
+        if !org.is_empty() && psd["organizationId"].as_str() == Some(org.as_str()) {
+            id = existing["id"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    let conn = json!({
+        "provider": crate::mistral::PROVIDER_ID,
+        "authType": "oauth",
+        "name": name,
+        "email": if email.is_empty() { Value::Null } else { json!(email) },
+        "priority": 0,
+        "isActive": 1,
+        "data": crate::mistral::encrypt_data(&data_plain),
+    });
+    s.db.upsert_connection(&id, &conn).map_err(|e| e.to_string())?;
+    Ok(masked_conn(s, &id))
+}
+
+async fn exchange_and_connect(s: &AppState, code: &str, state: &str, name: Option<String>) -> Result<Value, String> {
+    let session = s.pkce_sessions.lock().unwrap().remove(state)
+        .ok_or_else(|| "state PKCE tidak dikenal / sudah dipakai / kedaluwarsa — klik Connect lagi".to_string())?;
+    if crate::mistral::now_ms() - session.created_ms > 10 * 60 * 1000 {
+        return Err("sesi PKCE kedaluwarsa (10 menit) — klik Connect lagi".into());
+    }
+    let tokens = crate::mistral::exchange_code_http(&s.client, code, &session.verifier).await?;
+    crate::mistral::validate_id_token(&tokens, &session.nonce)?;
+    create_mistral_connection(s, tokens, name).await
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(n); i += 3; continue; }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// GET /api/oauth/mistral/auth-url — mulai OIDC Authorization Code + PKCE (flow utama).
+pub async fn mistral_auth_url(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    let verifier = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let state = uuid::Uuid::new_v4().simple().to_string();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    {
+        let mut map = s.pkce_sessions.lock().unwrap();
+        let now = crate::mistral::now_ms();
+        map.retain(|_, v| now - v.created_ms <= 10 * 60 * 1000);
+        map.insert(state.clone(), crate::mistral::PkceSession { verifier: verifier.clone(), nonce: nonce.clone(), created_ms: now });
+    }
+    let challenge = crate::mistral::pkce_challenge(&verifier);
+    let url = crate::mistral::build_authorization_url(&challenge, &state, &nonce);
+    (StatusCode::OK, Json(json!({
+        "url": url, "authorization_url": url,
+        "redirect_uri": crate::mistral::REDIRECT_URI,
+        "expires_in": 600,
+    }))).into_response()
+}
+
+/// GET callback (listener 8766 / route dashboard): terima code+state, tukar token, tampilkan halaman hasil.
+pub async fn mistral_callback(State(s): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let html = |ok: bool, msg: &str| {
+        let color = if ok { "#3fb950" } else { "#f85149" };
+        axum::response::Html(format!("<!doctype html><meta charset=utf-8><title>Mistral OIDC</title><body style='font-family:system-ui;background:#101418;color:#e6edf3;padding:40px'><h2 style='color:{color}'>{msg}</h2><p>Silakan kembali ke dashboard 9router di tab semula.</p></body>"))
+    };
+    if let Some(err) = q.get("error") {
+        return (StatusCode::BAD_REQUEST, html(false, &format!("Login Mistral gagal: {err}"))).into_response();
+    }
+    let (Some(code), Some(state)) = (q.get("code"), q.get("state")) else {
+        return (StatusCode::BAD_REQUEST, html(false, "Parameter code/state hilang pada callback.")).into_response();
+    };
+    match exchange_and_connect(&s, code, state, None).await {
+        Ok(_) => (StatusCode::OK, html(true, "Mistral Vibe terhubung (OIDC).")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, html(false, &format!("Gagal menyelesaikan login: {e}"))).into_response(),
+    }
+}
+
+/// POST /api/oauth/mistral/exchange {callbackUrl|code, state?, name?}
+/// Fallback tanpa tunnel: user menempel URL callback penuh dari address bar browser.
+pub async fn mistral_exchange_paste(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let mut code = body["code"].as_str().unwrap_or("").to_string();
+    let mut state = body["state"].as_str().unwrap_or("").to_string();
+    if let Some(url) = body["callbackUrl"].as_str().or_else(|| body["callback_url"].as_str()) {
+        if let Some(qs) = url.split('?').nth(1) {
+            for pair in qs.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k { "code" => code = pct_decode(v), "state" => state = pct_decode(v), _ => {} }
+                }
+            }
+        }
+    }
+    if code.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"code kosong (tempel URL callback penuh)"}))).into_response();
+    }
+    if state.is_empty() {
+        let sessions = s.pkce_sessions.lock().unwrap();
+        if sessions.len() == 1 {
+            state = sessions.keys().next().cloned().unwrap_or_default();
+        } else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"state tidak ada di callbackUrl dan sesi PKCE tidak unik"}))).into_response();
+        }
+    }
+    let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string());
+    match exchange_and_connect(&s, &code, &state, name).await {
+        Ok(conn) => (StatusCode::OK, Json(json!({"status":"ok","connection": conn}))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response(),
+    }
+}
+
 /// GET /api/oauth/mistral/device-code — mulai OIDC Device Code flow (RFC 8628).
 pub async fn mistral_device_code(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if !authed(&headers) { return deny(); }
@@ -118,25 +245,10 @@ pub async fn mistral_poll(State(s): State<AppState>, headers: HeaderMap, Json(bo
             (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":e}))).into_response()
         }
         crate::mistral::PollOutcome::Success(tokens) => {
-            // tenant discovery best-effort: gagal -> kosong, login tetap sukses
-            let (org, ws) = crate::mistral::discover_tenant(&s.client, &tokens).await;
-            let data_plain = crate::mistral::map_tokens(&tokens, &org, &ws, crate::mistral::now_ms());
-            let email = data_plain["providerSpecificData"]["email"].as_str().unwrap_or("").to_string();
-            let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string())
-                .unwrap_or_else(|| if !email.is_empty() { email.clone() } else { "Mistral Vibe".to_string() });
-            let id = new_id();
-            let conn = json!({
-                "provider": crate::mistral::PROVIDER_ID,
-                "authType": "oauth",
-                "name": name,
-                "email": if email.is_empty() { Value::Null } else { json!(email) },
-                "priority": 0,
-                "isActive": 1,
-                "data": crate::mistral::encrypt_data(&data_plain),
-            });
-            match s.db.upsert_connection(&id, &conn) {
-                Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status":"fatal","error": e.to_string()}))).into_response(),
+            let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string());
+            match create_mistral_connection(&s, tokens, name).await {
+                Ok(conn) => (StatusCode::OK, Json(json!({"status":"ok","connection": conn}))).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status":"fatal","error": e}))).into_response(),
             }
         }
     }

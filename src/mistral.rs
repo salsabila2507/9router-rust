@@ -6,7 +6,7 @@
 use crate::db::Db;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use base64::{engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -23,6 +23,11 @@ pub const TOKEN_URL: &str = "https://auth.mistral.ai/oauth2/token";
 pub const WORKSPACES_URL: &str = "https://api.mistral.ai/v1/users/me/workspaces?limit=1&offset=0";
 pub const MODELS_URL: &str = "https://api.mistral.ai/v1/models";
 pub const CHAT_URL: &str = "https://api.mistral.ai/v1/chat/completions";
+pub const AUTHORIZATION_URL: &str = "https://auth.mistral.ai/oauth2/auth";
+pub const AUDIENCE: &str = "https://api.mistral.ai";
+/// Redirect loopback resmi registasi CLI (sama seperti mistral-vibe _oidc_config).
+pub const REDIRECT_URI: &str = "http://127.0.0.1:8766/callback";
+pub const CALLBACK_PORT: u16 = 8766;
 pub const PROVIDER_ID: &str = "mistral-oauth";
 /// Versi Vibe client yang bentuk request-nya kita tiru (header/metadata seat attribution).
 pub const VIBE_VERSION: &str = "3.2.2";
@@ -412,6 +417,95 @@ pub fn mask_data(data_plain: &Value) -> Value {
     out
 }
 
+// ---------- Authorization Code + PKCE (flow utama, seperti Vibe CLI resmi) ----------
+
+#[derive(Debug, Clone)]
+pub struct PkceSession {
+    pub verifier: String,
+    pub nonce: String,
+    pub created_ms: i64,
+}
+
+pub fn pkce_challenge(verifier: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(verifier.as_bytes());
+    B64URL.encode(h.finalize())
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn build_authorization_url(challenge: &str, state: &str, nonce: &str) -> String {
+    let params: [(&str, &str); 9] = [
+        ("response_type", "code"),
+        ("client_id", CLIENT_ID),
+        ("redirect_uri", REDIRECT_URI),
+        ("scope", SCOPE),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        ("state", state),
+        ("nonce", nonce),
+        ("audience", AUDIENCE),
+    ];
+    let qs = params.iter().map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v))).collect::<Vec<_>>().join("&");
+    format!("{AUTHORIZATION_URL}?{qs}")
+}
+
+pub fn exchange_form(code: &str, verifier: &str) -> Vec<(String, String)> {
+    vec![
+        ("grant_type".into(), "authorization_code".into()),
+        ("code".into(), code.to_string()),
+        ("redirect_uri".into(), REDIRECT_URI.into()),
+        ("client_id".into(), CLIENT_ID.into()),
+        ("code_verifier".into(), verifier.to_string()),
+    ]
+}
+
+/// Validasi klaim id_token best-effort (nonce/iss/aud). Signature verification
+/// penuh via JWKS belum dilakukan (konsisten dengan device flow saat ini).
+pub fn validate_id_token(tokens: &Tokens, expected_nonce: &str) -> Result<Value, String> {
+    let Some(idt) = &tokens.id_token else { return Err("id_token missing in token response".into()) };
+    let c = jwt_claims(idt);
+    if let Some(n) = c["nonce"].as_str() {
+        if n != expected_nonce { return Err("id_token nonce mismatch".into()); }
+    }
+    if let Some(iss) = c["iss"].as_str() {
+        if iss != ISSUER { return Err("id_token issuer mismatch".into()); }
+    }
+    match &c["aud"] {
+        Value::String(s) if s != CLIENT_ID => return Err("id_token audience mismatch".into()),
+        Value::Array(a) if !a.iter().any(|x| x.as_str() == Some(CLIENT_ID)) => return Err("id_token audience mismatch".into()),
+        _ => {}
+    }
+    Ok(c)
+}
+
+pub async fn exchange_code_http(client: &reqwest::Client, code: &str, verifier: &str) -> Result<Tokens, String> {
+    let resp = client
+        .post(TOKEN_URL)
+        .form(&exchange_form(code, verifier))
+        .send()
+        .await
+        .map_err(|e| format!("code exchange failed: {e}"))?;
+    let status = resp.status();
+    let v: Value = resp.json().await.map_err(|e| format!("code exchange bad JSON: {e}"))?;
+    if let Some(err) = v["error"].as_str() {
+        return Err(err.to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("code exchange HTTP {status}"));
+    }
+    Ok(parse_tokens(&v))
+}
+
 // ---------- HTTP ----------
 
 pub async fn request_device_code(client: &reqwest::Client) -> Result<Value, String> {
@@ -708,6 +802,39 @@ mod tests {
         let chunk = json!({"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]},"finish_reason":null}]});
         let out = transform_stream_chunk(&chunk);
         assert_eq!(out["choices"][0]["delta"]["content"], "hi");
+    }
+
+    #[test]
+    fn pkce_rfc7636_vector_and_auth_url() {
+        // RFC 7636 Appendix B
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        let url = build_authorization_url("CHALLENGE", "STATE", "NONCE");
+        assert!(url.starts_with("https://auth.mistral.ai/oauth2/auth?"));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback"));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("code_challenge=CHALLENGE"));
+        assert!(url.contains("state=STATE") && url.contains("nonce=NONCE"));
+        assert!(url.contains("audience=https%3A%2F%2Fapi.mistral.ai"));
+        assert!(url.contains("scope=openid%20offline_access%20email%20profile"));
+    }
+
+    #[test]
+    fn exchange_form_and_nonce_validation() {
+        let f = exchange_form("CODE1", "VERIFIER1");
+        assert!(f.iter().any(|(k, v)| k == "grant_type" && v == "authorization_code"));
+        assert!(f.iter().any(|(k, v)| k == "code" && v == "CODE1"));
+        assert!(f.iter().any(|(k, v)| k == "code_verifier" && v == "VERIFIER1"));
+        assert!(f.iter().any(|(k, v)| k == "redirect_uri" && v == REDIRECT_URI));
+        // JWT payload: {"iss":"https://auth.mistral.ai","aud":"<client>","nonce":"N1","sub":"s1"}
+        let payload = B64URL.encode(format!(r#"{{"iss":"https://auth.mistral.ai","aud":"{CLIENT_ID}","nonce":"N1","sub":"s1"}}"#));
+        let mut t = sample_tokens();
+        t.id_token = Some(format!("eyJhbGciOiJub25lIn0.{payload}.sig"));
+        assert!(validate_id_token(&t, "N1").is_ok());
+        assert!(validate_id_token(&t, "WRONG").is_err());
     }
 
     #[test]

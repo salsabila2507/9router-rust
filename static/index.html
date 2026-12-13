@@ -71,10 +71,19 @@ nav button{margin-right:6px}
 <button onclick="addInj()">Simpan injection</button>
 <pre id="injections"></pre></section>
 
-<section id="sec-oauth" class="card hidden"><h3>OAuth — Mistral Vibe (device code)</h3>
-<p>Login Mistral tanpa password di sini: klik Connect, buka link verifikasi, login di situs Mistral, lalu halaman ini otomatis menyelesaikan koneksi (browser polling token, bukan authorization-code).</p>
+<section id="sec-oauth" class="card hidden"><h3>OAuth — Mistral Vibe (OIDC + PKCE, flow utama)</h3>
+<p>1) Klik Connect → login di Mistral → approve.<br>
+2) Browser diarahkan ke <code>127.0.0.1:8766/callback</code>. Pilih salah satu:<br>
+&nbsp;&nbsp;a. Tunnel dulu: <code>ssh -L 8766:localhost:8766 ubuntu@&lt;server&gt;</code> — halaman sukses muncul otomatis, atau<br>
+&nbsp;&nbsp;b. Halaman error/refused itu normal: salin URL lengkap dari address bar, tempel di bawah.</p>
 <input id="mvName" placeholder="nama koneksi (opsional)">
-<button onclick="mistralConnect()">Connect Mistral Vibe</button>
+<button onclick="mistralAuthCode()">Connect Mistral Vibe (OIDC + PKCE)</button>
+<div id="mvPkceState" style="margin-top:10px"></div>
+<input id="mvCallbackUrl" placeholder="tempel URL callback penuh (code+state)" size="70">
+<button onclick="mistralExchange()">Selesaikan dari callback URL</button>
+<pre id="mvPkceLog"></pre>
+<h4>Fallback: device code</h4>
+<button class="secondary" onclick="mistralConnect()">Connect via device code</button>
 <div id="mvState" style="margin-top:10px"></div>
 <pre id="mvLog"></pre>
 <p style="opacity:.75">Model: mistral-large-latest, mistral-medium-latest, mistral-small-latest, zai-glm-5-4, zai-glm-5-3, zai-glm-5-3-flash, deepseek-v4-1-flash-1017, magistral-*, ministral-*, codestral-latest (+ id arbitrer). Pakai sebagai <code>mistral-oauth/&lt;model&gt;</code> atau alias <code>mvibe/&lt;model&gt;</code>.</p>
@@ -160,6 +169,24 @@ async function mistralConnect(){
       mvState.innerHTML='<b style="color:#f85149">Gagal: '+(r.error||'error')+'</b> — klik Connect lagi untuk kode baru.';
     }
   }, intervalMs);
+}
+async function mistralAuthCode(){
+  mvPkceLog.textContent='meminta authorization URL...';
+  const r = await api('/api/oauth/mistral/auth-url');
+  if(!r.url){ mvPkceLog.textContent='gagal: '+JSON.stringify(r); return; }
+  mvPkceState.innerHTML='Login di tab baru yang terbuka. Setelah approve, browser menuju 127.0.0.1:8766 — tempel URL-nya di bawah bila halaman callback tidak termuat.';
+  mvPkceLog.textContent='auth URL diterbitkan (sesi PKCE 10 menit). redirect: '+r.redirect_uri;
+  window.open(r.url,'_blank');
+}
+async function mistralExchange(){
+  const r = await api('/api/oauth/mistral/exchange',{method:'POST',body:JSON.stringify({callbackUrl:mvCallbackUrl.value, name:mvName.value})});
+  if(r.status==='ok'){
+    mvPkceState.innerHTML='<b style="color:#3fb950">Terhubung via OIDC auth-code.</b>';
+    mvPkceLog.textContent=JSON.stringify(r.connection,null,1);
+    loadConns();
+  } else {
+    mvPkceState.innerHTML='<b style="color:#f85149">Gagal: '+(r.error||'error')+'</b>';
+  }
 }
 if(TOK) enter();
 </script></body></html>

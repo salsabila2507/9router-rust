@@ -18,6 +18,7 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub limiter: Arc<Mutex<HashMap<String, RateState>>>,
     pub model_cache: Arc<Mutex<HashMap<String, (Instant, Vec<String>)>>>,
+    pub pkce_sessions: Arc<Mutex<HashMap<String, crate::mistral::PkceSession>>>,
 }
 
 #[derive(Default)]

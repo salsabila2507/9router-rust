@@ -38,8 +38,11 @@ Env: `PORT` (default 20127), `DATA_DIR` (default `./data`), `DATABASE_PATH`,
   combos CRUD, api-keys CRUD, injections CRUD, settings, usage, test-connection,
   login berbasis `INITIAL_PASSWORD` + token HMAC.
 - **Dashboard UI** statis fungsional (vanilla JS) di `/`.
-- **Mistral Vibe (`mistral-oauth`, alias `mvibe`)**: OIDC Device Code (RFC 8628,
-  public client resmi mistral-vibe `829da7e7-628f-4795-829a-8cca609c76d4`),
+- **Mistral Vibe (`mistral-oauth`, alias `mvibe`)**: OIDC Authorization Code + PKCE
+  (flow utama, redirect loopback `127.0.0.1:8766/callback` — listener callback
+  di port 8766 untuk tunnel SSH, atau tempel callback URL di dashboard),
+  OIDC Device Code (RFC 8628) sebagai fallback. Public client resmi
+  mistral-vibe `829da7e7-628f-4795-829a-8cca609c76d4`,
   tenant discovery org/workspace, inference dengan Bearer id_token + header
   tenant + seat attribution (user-agent/x-affinity/metadata `vibe_client`),
   body strict (thinking/reasoning/client_metadata dibuang), refresh otomatis
