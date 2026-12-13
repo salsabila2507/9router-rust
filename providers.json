@@ -7845,6 +7845,30 @@
    {
     "id": "codestral-latest",
     "name": "Codestral"
+   },
+   {
+    "id": "zai-glm-5-3-flash-vibe-free",
+    "name": "ZAI GLM 5.3 Flash (Vibe Free)"
+   },
+   {
+    "id": "mistral-medium-3-5",
+    "name": "Mistral Medium 3.5 (3-5)"
+   },
+   {
+    "id": "mistral-vibe-cli-latest",
+    "name": "Mistral Vibe CLI (latest)"
+   },
+   {
+    "id": "mistral-vibe-cli-fast",
+    "name": "Mistral Vibe CLI Fast"
+   },
+   {
+    "id": "mistral-vibe-cli-with-tools",
+    "name": "Mistral Vibe CLI with Tools"
+   },
+   {
+    "id": "mistral-code-latest",
+    "name": "Mistral Code (latest)"
    }
   ]
  }
