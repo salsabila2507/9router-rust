@@ -383,7 +383,30 @@ async fn resolve_targets(state: &AppState, model: &str, req: &Value, caller: &Ca
 fn parse_target(state: &AppState, s: &str) -> Target {
     let db = &state.db;
     if let Some(idx) = s.find('/') {
-        return Target { provider: registry::canonical_provider(&s[..idx]), upstream_model: s[idx + 1..].to_string(), orig: s.to_string() };
+        let seg = &s[..idx];
+        let bare = &s[idx + 1..];
+        let canonical = registry::canonical_provider(seg);
+        let known = registry::find_provider(seg).is_some() || db.get_node(seg).is_some() || canonical == seg && registry::find_provider(&canonical).is_some();
+        if known {
+            return Target { provider: canonical, upstream_model: bare.to_string(), orig: s.to_string() };
+        }
+        // Segmen depan bukan provider yang dikenal (mis. client mengirim
+        // "deepseek/deepseek-v4.1-flash-1017" dari katalog gateway):
+        // cari provider terhubung yang katalog seed-nya memuat id penuh/bare ini.
+        for prov in registry::all_providers() {
+            let pid = prov["id"].as_str().unwrap_or("").to_string();
+            let connected = !db.active_connections(&pid).is_empty() || db.get_node(&pid).is_some()
+                || pid == "opencode" || pid == "devin-cli" || pid == "mimo-free";
+            if !connected { continue; }
+            let models = prov["models"].as_array().cloned().unwrap_or_default();
+            if models.iter().any(|m| m["id"] == s) {
+                return Target { provider: pid, upstream_model: s.to_string(), orig: s.to_string() };
+            }
+            if models.iter().any(|m| m["id"] == bare) {
+                return Target { provider: pid, upstream_model: bare.to_string(), orig: s.to_string() };
+            }
+        }
+        return Target { provider: canonical, upstream_model: bare.to_string(), orig: s.to_string() };
     }
     // bare model: kandidat provider yang punya model ini; yang terhubung didahulukan,
     // lalu dipilih bergantian (round-robin antar-provider) bila ada >1 kandidat terhubung.
