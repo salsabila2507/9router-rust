@@ -540,6 +540,9 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
         .and_then(|id| s.db.get_connection(id))
         .map(|c| { let d = crate::mistral::decrypt_data(&c["data"]); d["apiKey"].as_str().or_else(|| d["accessToken"].as_str()).unwrap_or("").to_string() })
         .filter(|k| !k.is_empty())
+        .or_else(|| s.db.active_connections(&provider).into_iter().next()
+            .map(|c| { let d = crate::mistral::decrypt_data(&c["data"]); d["apiKey"].as_str().or_else(|| d["accessToken"].as_str()).unwrap_or("").to_string() })
+            .filter(|k| !k.is_empty()))
         .unwrap_or_else(|| body["data"]["apiKey"].as_str().or_else(|| body["apiKey"].as_str()).unwrap_or("").to_string());
     let base = if !base_override.is_empty() { base_override.clone() }
         else if let Some(n) = s.db.get_node(&provider) { n["data"]["baseUrl"].as_str().unwrap_or("").to_string() }
