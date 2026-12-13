@@ -513,6 +513,11 @@ window.addEventListener('resize', () => drawChart());
 
 /* ---------- providers ---------- */
 function badgeAuth(a){ const k = a==='oauth'?'oauth':(a==='apikey'?'apikey':'free'); return `<span class="badge ${k}">${esc(a||'-')}</span>`; }
+function allNodeModels(n){
+  const ids = new Set(nodeModels(n.id));
+  for(const m of (n.data?.models || [])) ids.add(typeof m === 'string' ? m : (m.id || ''));
+  return [...ids].filter(Boolean);
+}
 function nodeModels(id){
   const fromCatalog = S.models.filter(m => m.owned_by === id).map(m => m.id.startsWith(id + '/') ? m.id.slice(id.length + 1) : m.id);
   if(fromCatalog.length) return fromCatalog;
@@ -538,8 +543,7 @@ function renderProviders(){
     : `Menampilkan ${Math.min(totalShown, 60)} dari ${totalShown} provider — yang terhubung selalu di paling atas`;
   $('providersBody').innerHTML = items.slice(0,60).map(({p, isNode, conn}) => {
     const [bg] = palFor(p.id);
-    const models = (p.models||[]).slice(0,4).map(m => `<span class="chip">${esc(m.id||m)}</span>`).join(' ');
-    const more = (p.models||[]).length > 4 ? ` <span class="hint">+${p.models.length-4} model</span>` : '';
+    const models = (p.models||[]).map(m => `<span class="chip">${esc(m.id||m)}</span>`).join(' ');
     const acts = isNode
       ? `<button class="small pink" onclick="openProvider('${esc(p.id)}')">Semua model (${(p.models||[]).length})</button><button class="small blue" onclick="testNode('${esc(p.id)}')">Tes</button>`
       : `<button class="small pink" onclick="openProvider('${esc(p.id)}')">Semua model (${(p.models||[]).length})</button><button class="small secondary" onclick="pickProvider('${esc(p.id)}')">+ Pakai</button>`;
@@ -548,7 +552,7 @@ function renderProviders(){
       <div style="min-width:0"><div class="nm">${esc(p.id)}</div><div class="al">${isNode ? 'custom provider' : (p.alias && p.alias!==p.id ? 'alias: '+esc(p.alias) : esc(p.category||''))}</div></div></div>
       <div class="url">${esc(p.baseUrl||'— (executor khusus)')}</div>
       <div>${badgeAuth(p.authType)} ${conn ? '<span class="badge on">terhubung</span>' : ''} ${isNode ? '<span class="badge">custom</span>' : (p.passthrough ? '<span class="badge">passthrough</span>' : '')}</div>
-      <div style="margin-top:6px">${models}${more}</div>
+      <div style="margin-top:6px">${models || '<span class="hint">belum ada model terdaftar</span>'}</div>
       <div class="acts">${acts}</div>
     </div>`;
   }).join('') || '<div class="empty">Tidak ada yang cocok.</div>';
@@ -621,8 +625,8 @@ function renderNodes(){
   const w = $('nodesWrap');
   if(!S.nodes.length){ w.className='empty'; w.textContent='Belum ada custom provider.'; return; }
   w.className='';
-  w.innerHTML = `<table><thead><tr><th>ID</th><th>Nama</th><th>Base URL</th><th>Format</th><th>Model</th><th>Aksi</th></tr></thead><tbody>${
-    S.nodes.map(n => `<tr><td><b>${esc(n.id)}</b></td><td>${esc(n.name||'-')}</td><td style="word-break:break-all">${esc(n.data?.baseUrl||'—')}</td><td><span class="badge">${esc(n.data?.format||'openai')}</span></td><td>${(n.data?.models||[]).map(m=>`<span class="chip">${esc(typeof m==='string'?m:m.id||'')}</span>`).join(' ')||'<span class="hint">dari /models upstream</span>'}</td><td style="white-space:nowrap"><button class="small blue" onclick="testNode('${esc(n.id)}')">Tes</button> <button class="danger small" onclick="delItem('/api/nodes/${esc(n.id)}','custom provider')">Hapus</button></td></tr>`).join('')
+  w.innerHTML = `<table><thead><tr><th>ID</th><th>Nama</th><th>Base URL</th><th>Format</th><th>Semua model</th><th>Aksi</th></tr></thead><tbody>${
+    S.nodes.map(n => { const ms = allNodeModels(n); return `<tr><td><b>${esc(n.id)}</b></td><td>${esc(n.name||'-')}</td><td style="word-break:break-all">${esc(n.data?.baseUrl||'—')}</td><td><span class="badge">${esc(n.data?.format||'openai')}</span></td><td>${ms.map(mid=>`<span class="chip">${esc(mid)}</span>`).join(' ')||'<span class="hint">belum ada — upstream tidak membalas /models</span>'} <span class="badge on">${ms.length} model</span></td><td style="white-space:nowrap"><button class="small pink" onclick="openProvider('${esc(n.id)}')">Semua model</button> <button class="small blue" onclick="testNode('${esc(n.id)}')">Tes</button> <button class="danger small" onclick="delItem('/api/nodes/${esc(n.id)}','custom provider')">Hapus</button></td></tr>`; }).join('')
   }</tbody></table>`;
 }
 async function testNode(id){
