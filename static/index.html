@@ -513,27 +513,43 @@ window.addEventListener('resize', () => drawChart());
 
 /* ---------- providers ---------- */
 function badgeAuth(a){ const k = a==='oauth'?'oauth':(a==='apikey'?'apikey':'free'); return `<span class="badge ${k}">${esc(a||'-')}</span>`; }
+function nodeModels(id){
+  const fromCatalog = S.models.filter(m => m.owned_by === id).map(m => m.id.startsWith(id + '/') ? m.id.slice(id.length + 1) : m.id);
+  if(fromCatalog.length) return fromCatalog;
+  const n = S.nodes.find(x => x.id === id);
+  return ((n?.data?.models) || []).map(m => typeof m === 'string' ? m : (m.id || ''));
+}
 function renderProviders(){
   const q = ($('pq').value || '').toLowerCase();
   const connected = new Set([...S.connections.map(c => c.provider), ...S.nodes.map(n => n.id)]);
   const onlyConn = $('provConnectedOnly')?.checked;
-  let list = S.providers.filter(p => !onlyConn || connected.has(p.id));
-  if(q) list = list.filter(p => JSON.stringify(p).toLowerCase().includes(q));
-  const totalShown = list.length;
+  // registry + custom nodes digabung; yang terhubung selalu paling atas
+  let items = S.providers.map(p => ({p, isNode:false, conn: connected.has(p.id)}));
+  for(const n of S.nodes){
+    items.push({p:{id:n.id, alias:'', authType:'apikey', category:'custom', baseUrl:n.data?.baseUrl||'', passthrough:true,
+      models: nodeModels(n.id).map(mid => ({id:mid}))}, isNode:true, conn:true});
+  }
+  if(onlyConn) items = items.filter(it => it.conn);
+  if(q) items = items.filter(it => JSON.stringify(it.p).toLowerCase().includes(q));
+  items.sort((a,b) => (b.conn - a.conn) || a.p.id.localeCompare(b.p.id));
+  const totalShown = items.length;
   $('providerCount').textContent = onlyConn
-    ? `${totalShown} provider terhubung (dari ${S.providers.length} di registry — matikan toggle untuk melihat semua)`
-    : `Menampilkan ${Math.min(totalShown, 60)} dari ${totalShown} provider di registry`;
-  $('providersBody').innerHTML = list.slice(0,60).map(p => {
+    ? `${totalShown} provider terhubung, urut teratas yang punya key (dari ${S.providers.length} di registry + ${S.nodes.length} custom — matikan toggle untuk melihat semua)`
+    : `Menampilkan ${Math.min(totalShown, 60)} dari ${totalShown} provider — yang terhubung selalu di paling atas`;
+  $('providersBody').innerHTML = items.slice(0,60).map(({p, isNode, conn}) => {
     const [bg] = palFor(p.id);
     const models = (p.models||[]).slice(0,4).map(m => `<span class="chip">${esc(m.id||m)}</span>`).join(' ');
     const more = (p.models||[]).length > 4 ? ` <span class="hint">+${p.models.length-4} model</span>` : '';
-    return `<div class="pcard">
+    const acts = isNode
+      ? `<button class="small pink" onclick="openProvider('${esc(p.id)}')">Semua model (${(p.models||[]).length})</button><button class="small blue" onclick="testNode('${esc(p.id)}')">Tes</button>`
+      : `<button class="small pink" onclick="openProvider('${esc(p.id)}')">Semua model (${(p.models||[]).length})</button><button class="small secondary" onclick="pickProvider('${esc(p.id)}')">+ Pakai</button>`;
+    return `<div class="pcard" ${conn ? 'style="box-shadow:7px 10px 0 var(--ink)"' : ''}>
       <div class="head"><div class="avatar" style="background:${bg}">${esc(initials(p.id))}</div>
-      <div style="min-width:0"><div class="nm">${esc(p.id)}</div><div class="al">${p.alias && p.alias!==p.id ? 'alias: '+esc(p.alias) : esc(p.category||'')}</div></div></div>
+      <div style="min-width:0"><div class="nm">${esc(p.id)}</div><div class="al">${isNode ? 'custom provider' : (p.alias && p.alias!==p.id ? 'alias: '+esc(p.alias) : esc(p.category||''))}</div></div></div>
       <div class="url">${esc(p.baseUrl||'— (executor khusus)')}</div>
-      <div>${badgeAuth(p.authType)} ${connected.has(p.id) ? '<span class="badge on">terhubung</span>' : ''} ${p.passthrough ? '<span class="badge">passthrough</span>' : ''}</div>
+      <div>${badgeAuth(p.authType)} ${conn ? '<span class="badge on">terhubung</span>' : ''} ${isNode ? '<span class="badge">custom</span>' : (p.passthrough ? '<span class="badge">passthrough</span>' : '')}</div>
       <div style="margin-top:6px">${models}${more}</div>
-      <div class="acts"><button class="small pink" onclick="openProvider('${esc(p.id)}')">Semua model (${(p.models||[]).length})</button><button class="small secondary" onclick="pickProvider('${esc(p.id)}')">+ Pakai</button></div>
+      <div class="acts">${acts}</div>
     </div>`;
   }).join('') || '<div class="empty">Tidak ada yang cocok.</div>';
 }
@@ -541,7 +557,12 @@ function pickProvider(id){ show('providers'); $('connProvider').value = id; $('c
 
 /* modal: semua model satu provider + test per model */
 function openProvider(id){
-  const p = S.providers.find(x => x.id === id); if(!p) return;
+  let p = S.providers.find(x => x.id === id);
+  if(!p){
+    const n = S.nodes.find(x => x.id === id); if(!n) return;
+    p = {id, alias:'', authType:'apikey', category:'custom', baseUrl:n.data?.baseUrl||'', passthrough:true,
+         models: nodeModels(id).map(mid => ({id:mid}))};
+  }
   const [bg] = palFor(p.id);
   $('pmAvatar').textContent = initials(p.id); $('pmAvatar').style.background = bg;
   $('pmTitle').textContent = p.id;
