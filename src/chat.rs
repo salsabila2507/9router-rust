@@ -151,6 +151,7 @@ fn check_limits(state: &AppState, caller: &Caller) -> Result<(), Response> {
     Ok(())
 }
 
+pub fn release_concurrent_pub(state: &AppState, caller: &Caller) { release_concurrent(state, caller) }
 fn release_concurrent(state: &AppState, caller: &Caller) {
     if caller.key_record.is_none() { return; }
     if let Some(st) = state.limiter.lock().unwrap().get_mut(&caller.key_id) {
@@ -876,6 +877,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         let is_claude = target.provider == crate::anthropic::PROVIDER_ID;
         let is_mimo = target.provider == crate::mimo::PROVIDER_ID;
         let is_devin = target.provider == crate::devin::PROVIDER_ID;
+        let is_capy = target.provider == crate::capy::PROVIDER_ID;
         let is_opencode = target.provider == crate::opencode::PROVIDER_ID;
         let is_glm = target.provider == crate::glm::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
@@ -904,6 +906,9 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         }
         conns = order_connections(&state, &target.provider, &target.upstream_model, conns);
 
+        if is_capy {
+            return crate::capy::execute_all(state.clone(), caller, conns, req.clone(), &target.upstream_model, &requested, endpoint, stream).await;
+        }
         if is_devin {
             return crate::devin::execute(state.clone(), caller, req.clone(), &target.upstream_model, &requested, endpoint, stream).await;
         }
@@ -1426,7 +1431,7 @@ async fn fetch_live_models(state: &AppState, provider_id: &str, base: &str, fmt:
     let out = match rb.send().await {
         Ok(r) if r.status().is_success() => {
             let v: Value = r.json().await.unwrap_or(json!({}));
-            let arr = v["data"].as_array().or_else(|| v["models"].as_array()).cloned().unwrap_or_default();
+            let arr = v["data"].as_array().or_else(|| v["models"].as_array()).or_else(|| v["items"].as_array()).cloned().unwrap_or_default();
             arr.iter().filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()).map(|s| s.trim_start_matches("models/").to_string())).collect()
         }
         _ => vec![],

@@ -230,6 +230,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
         <div class="field"><label>API key</label><input id="connKey" placeholder="tempel API key" size="32"></div>
         <div class="field"><label>Custom headers (JSON, opsional)</label><input id="connHeaders" placeholder='{"User-Agent":"…"}' size="26"></div>
         <div class="field"><label>Proxy pool</label><select id="connPool"><option value="">Tanpa proxy</option></select></div>
+        <div class="field"><label>Project ID (Capy, opsional)</label><input id="connProject" placeholder="kosong = project pertama"></div>
         <button onclick="addConn()">Simpan koneksi</button>
       </div>
       <h3>Koneksi tersimpan</h3>
@@ -752,6 +753,7 @@ async function addConn(){
   const hdrTxt = $('connHeaders').value.trim();
   if(hdrTxt){ try { body.data.customHeaders = JSON.parse(hdrTxt); } catch(e){ toast('Custom headers harus JSON valid, contoh: {"User-Agent":"…"}', false); return; } }
   if($('connPool').value) body.data.proxyPoolId = $('connPool').value;
+  if($('connProject').value.trim()) body.data.projectId = $('connProject').value.trim();
   if(!body.provider || !body.data.apiKey){ toast('Pilih provider dan isi API key', false); return; }
   const r = await api('/api/connections', {method:'POST', body: JSON.stringify(body)});
   if(r.connection){ toast('Koneksi tersimpan'); $('connKey').value=''; await loadAll(); }

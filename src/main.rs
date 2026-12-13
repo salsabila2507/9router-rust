@@ -2,6 +2,7 @@ mod chat;
 mod dashboard;
 mod db;
 mod anthropic;
+mod capy;
 mod devin;
 mod mimo;
 mod glm;
