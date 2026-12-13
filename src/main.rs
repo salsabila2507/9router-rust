@@ -1,6 +1,7 @@
 mod chat;
 mod dashboard;
 mod db;
+mod codex;
 mod mistral;
 mod registry;
 mod translate;
@@ -58,6 +59,21 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+// Listener callback Codex di port tetap 1455 (redirect resmi CLI)
+    let cx_state = state.clone();
+    tokio::spawn(async move {
+        let cx_app = Router::new()
+            .route("/auth/callback", get(dashboard::codex_callback))
+            .with_state(cx_state);
+        match tokio::net::TcpListener::bind(("127.0.0.1", codex::CALLBACK_PORT)).await {
+            Ok(l) => {
+                eprintln!("codex OIDC callback listener on http://127.0.0.1:{}/auth/callback", codex::CALLBACK_PORT);
+                let _ = axum::serve(l, cx_app).await;
+            }
+            Err(e) => eprintln!("codex callback listener unavailable ({e}); paste-callback flow tetap tersedia"),
+        }
+    });
+
     let app = Router::new()
         // OpenAI-compatible API
         .route("/v1/chat/completions", post(chat::chat_completions))
@@ -98,6 +114,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/oauth/mistral/callback", get(dashboard::mistral_callback))
         .route("/api/oauth/mistral/auth-url", get(dashboard::mistral_auth_url))
         .route("/api/oauth/mistral/exchange", post(dashboard::mistral_exchange_paste))
+        .route("/api/oauth/codex/auth-url", get(dashboard::codex_auth_url))
+        .route("/api/oauth/codex/exchange", post(dashboard::codex_exchange_paste))
+        .route("/api/connections/{id}/codex/refresh", post(dashboard::codex_refresh_conn))
+        .route("/oauth/codex/callback", get(dashboard::codex_callback))
         .route("/api/oauth/mistral/device-code", get(dashboard::mistral_device_code))
         .route("/api/oauth/mistral/poll", post(dashboard::mistral_poll))
         .route("/api/connections/{id}/mistral/refresh", post(dashboard::mistral_refresh_conn))
@@ -111,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
     if std::env::var("INITIAL_PASSWORD").is_err() {
         eprintln!("WARNING: INITIAL_PASSWORD not set, dashboard password defaults to '123456' — set it before exposing!");
     }
+
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())

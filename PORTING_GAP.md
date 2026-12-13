@@ -27,7 +27,8 @@ Target: paritas fitur penuh. Dokumen ini dicatat dari audit kode asli
 ## Belum terport (sisa pekerjaan — urut dampak)
 
 ### Belum ada backend-nya sama sekali
-- [ ] Executor/OAuth per-provider di luar pola HTTP generik: Codex (Responses API + OAuth), Claude Code, Gemini CLI, Kiro (EventStream), Cursor (protobuf), Antigravity, Copilot, Windsurf, dll (`open-sse/executors/*` ±50 file)
+- [x] Codex: executor Responses API (transform chat→responses persis executor asli: instructions default, developer role, strip server-ids, flat function tools, reasoning effort, allowlist, lite models via input-prefix; forceStream dengan perakitan SSE untuk client non-stream; peek error kapasitas/overload + retry) + OAuth auth-code/PKCE port 1455 + refresh JSON lead 10m/max-age 8d terdedup + header ChatGPT-Account-ID/originator/UA codex_cli_rs
+- [ ] Executor/OAuth per-provider lain di luar pola HTTP generik: Claude Code, Gemini CLI, Kiro (EventStream), Cursor (protobuf), Antigravity, Copilot, Windsurf, dll (`open-sse/executors/*` ±50 file)
 - [ ] Web-cookie executors: chatgpt-web, gemini-web, deepseek-web, perplexity-web, grok-web, muse-web, dsb.
 - [ ] Alur OAuth per provider (authorization-code/PKCE/device per provider, token refresh terjadwal, import langganan) — baru Mistral Vibe yang lengkap
 - [x] Media passthrough: `/v1/images/generations`, `/v1/embeddings`, `/v1/audio/speech` (bytes), `/v1/audio/transcriptions` (multipart) — generik OpenAI-compatible + header Mistral; catatan live: token seat Mistral hanya diterima di chat completions (embeddings/audio dibalas 401/402 upstream), image jerouter sedang down di sisi mereka

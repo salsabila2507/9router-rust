@@ -326,6 +326,16 @@ fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, ups
     let url: String;
     let mut rb: reqwest::RequestBuilder;
     match up.format.as_str() {
+        "codex" => {
+            url = registry::chat_url(&up.url.clone(), "codex", upstream_model);
+            let session = conn["id"].as_str().unwrap_or("default").to_string();
+            let (cx_body, lite_no_search) = crate::codex::openai_to_responses(req, upstream_model, &session);
+            body = cx_body;
+            rb = client.post(&url);
+            for (k, v) in crate::codex::codex_headers(conn, &session, lite_no_search) {
+                rb = rb.header(k, v);
+            }
+        }
         "claude" => {
             url = registry::chat_url(&up.base, "claude", upstream_model);
             body = translate::openai_to_claude(req, upstream_model);
@@ -665,6 +675,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             if map.len() > 5000 { map.retain(|_, v| !v.is_empty()); }
         }
         let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
+        let is_codex = target.provider == crate::codex::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
             Some(u) => u,
             None => { last_err = format!("Provider '{}' has no baseUrl (executor khusus belum terport / node belum dibuat)", target.provider); attempts.push(last_err.clone()); continue; }
@@ -686,6 +697,12 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
 
         for conn0 in &conns {
             let mut conn = conn0.clone();
+            if is_codex {
+                match crate::codex::ensure_fresh(&state.db, &state.client, &conn, false).await {
+                    Ok(c) => conn = c,
+                    Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
+                }
+            }
             // Mistral Vibe: segarkan token sebelum expiry (buffer 5 menit), dedupe per refresh_token
             if is_mistral {
                 if crate::mistral::requires_relogin(&conn) {
@@ -700,12 +717,13 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             }
 
             let mut attempt = 0;
+            let mut codex_retries = 0;
             'attempt_loop: loop {
                 attempt += 1;
                 inflight_inc(&state, conn["id"].as_str().unwrap_or(""));
                 let proxy_client = client_for_conn(&state, &conn);
                 let rb = build_request(&proxy_client, &up, &target.provider, &target.upstream_model, &req, &conn, stream);
-                let resp = match rb.send().await {
+                let mut resp = match rb.send().await {
                     Ok(r) => r,
                     Err(e) => { inflight_dec(&state, conn["id"].as_str().unwrap_or("")); health_fail(&state, conn["id"].as_str().unwrap_or("")); last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); break 'attempt_loop; }
                 };
@@ -713,9 +731,14 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 inflight_dec(&state, conn["id"].as_str().unwrap_or(""));
                 if !status.is_success() {
                     health_fail(&state, conn["id"].as_str().unwrap_or(""));
-                    // Mistral: 401 -> paksa refresh sekali lalu retry koneksi yang sama
-                    if is_mistral && status.as_u16() == 401 && attempt == 1 {
-                        match crate::mistral::ensure_fresh(&state.db, &state.client, &conn, true).await {
+                    // Mistral/Codex: 401 -> paksa refresh sekali lalu retry koneksi yang sama
+                    if (is_mistral || is_codex) && status.as_u16() == 401 && attempt == 1 {
+                        let refreshed = if is_codex {
+                            crate::codex::ensure_fresh(&state.db, &state.client, &conn, true).await
+                        } else {
+                            crate::mistral::ensure_fresh(&state.db, &state.client, &conn, true).await
+                        };
+                        match refreshed {
                             Ok(c) => { conn = c; continue 'attempt_loop; }
                             Err(e) => { last_err = e; attempts.push(last_err.clone()); break 'attempt_loop; }
                         }
@@ -727,9 +750,27 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 }
                 health_ok(&state, conn["id"].as_str().unwrap_or(""));
                 if !stream {
-                    let v: Value = match resp.json().await {
-                        Ok(v) => v,
-                        Err(e) => { last_err = format!("{}: bad JSON ({e})", target.provider); attempts.push(last_err.clone()); break 'attempt_loop; }
+                    let v: Value = if is_codex {
+                        let text = resp.text().await.unwrap_or_default();
+                        match crate::codex::assemble_responses_sse(&text, &requested) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                let transient = crate::codex::peek_sse_error(&msg).map(|(acct, _)| !acct).unwrap_or(false)
+                                    || msg.contains("overloaded") || msg.contains("service_unavailable");
+                                if transient && codex_retries < 3 {
+                                    codex_retries += 1;
+                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                    continue 'attempt_loop;
+                                }
+                                last_err = format!("{}: {}", target.provider, msg); attempts.push(last_err.clone());
+                                break 'attempt_loop;
+                            }
+                        }
+                    } else {
+                        match resp.json().await {
+                            Ok(v) => v,
+                            Err(e) => { last_err = format!("{}: bad JSON ({e})", target.provider); attempts.push(last_err.clone()); break 'attempt_loop; }
+                        }
                     };
                     let mut translated = match up.format.as_str() {
                         "claude" => translate::claude_to_openai(&v, &requested),
@@ -748,8 +789,37 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                     state.db.log_usage_full(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id, started_at.elapsed().as_millis() as i64, caller.ip.as_deref().unwrap_or(""));
                     release_concurrent(&state, &caller);
                     return (StatusCode::OK, Json(translated)).into_response();
+                } else if is_codex {
+                    // Peek SSE seperti executor asli: error kapasitas/overload
+                    // sebelum output pertama -> retry/failover, bukan diteruskan ke klien.
+                    let mut prefix: Vec<u8> = vec![];
+                    let mut peek_text = String::new();
+                    let mut peek_hit: Option<(bool, String)> = None;
+                    while prefix.len() < 256 * 1024 {
+                        match resp.chunk().await {
+                            Ok(Some(bytes)) => {
+                                peek_text.push_str(&String::from_utf8_lossy(&bytes));
+                                prefix.extend_from_slice(&bytes);
+                                if let Some(e) = crate::codex::peek_sse_error(&peek_text) { peek_hit = Some(e); break; }
+                                if peek_text.contains("response.output_text.delta") || peek_text.contains("response.function_call_arguments.delta") { break; }
+                            }
+                            Ok(None) => break,
+                            Err(e) => { last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); break 'attempt_loop; }
+                        }
+                    }
+                    if let Some((acct_fallback, msg)) = peek_hit {
+                        if !acct_fallback && codex_retries < 3 {
+                            codex_retries += 1;
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue 'attempt_loop;
+                        }
+                        health_fail(&state, conn["id"].as_str().unwrap_or(""));
+                        last_err = msg; attempts.push(last_err.clone());
+                        break 'attempt_loop;
+                    }
+                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint, prefix);
                 } else {
-                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint);
+                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint, vec![]);
                 }
             }
         }
@@ -776,6 +846,7 @@ fn stream_response(
     requested: &str,
     request_id: &str,
     endpoint: &str,
+    prefix: Vec<u8>,
 ) -> Response {
     struct S {
         stream: futures_util::stream::BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
@@ -785,6 +856,8 @@ fn stream_response(
         saw_done: bool,
         started_ms: i64,
         ip: String,
+        pending: Option<bytes::Bytes>,
+        codex: crate::codex::RespStreamState,
         fmt: String,
         model: String,
         id: String,
@@ -820,6 +893,8 @@ fn stream_response(
         saw_done: false,
         started_ms: crate::mistral::now_ms(),
         ip: caller.ip.clone().unwrap_or_default(),
+        pending: if prefix.is_empty() { None } else { Some(bytes::Bytes::from(prefix)) },
+        codex: crate::codex::RespStreamState::default(),
         fmt: up.format.clone(),
         model: requested.to_string(),
         id: request_id.to_string(),
@@ -837,7 +912,12 @@ fn stream_response(
 
     let s = futures_util::stream::unfold(init, |mut st: S| async move {
         if st.done { return None; }
-        match st.stream.next().await {
+        let first = if let Some(p) = st.pending.take() {
+            Some(Ok::<bytes::Bytes, reqwest::Error>(p))
+        } else {
+            st.stream.next().await
+        };
+        match first {
             Some(Ok(chunk)) => {
                 let raw_text = String::from_utf8_lossy(&chunk).to_string();
                 if st.fmt == "openai" && !st.is_mistral {
@@ -888,6 +968,14 @@ fn stream_response(
                         }
                         let c = crate::mistral::transform_stream_chunk(&parsed);
                         out.extend_from_slice(format!("data: {}\n\n", c).as_bytes());
+                    } else if st.fmt == "codex" {
+                        if let Some(c) = crate::codex::responses_event_to_chunk(&parsed, &st.model, &mut st.codex) {
+                            if let Some(u) = &st.codex.usage {
+                                st.pt = u["prompt_tokens"].as_i64().unwrap_or(st.pt);
+                                st.ct = u["completion_tokens"].as_i64().unwrap_or(st.ct);
+                            }
+                            out.extend_from_slice(format!("data: {}\n\n", c).as_bytes());
+                        }
                     } else if st.fmt == "gemini" {
                         if let Some(c) = translate::gemini_stream_chunk(&parsed, &st.model, &st.id) {
                             out.extend_from_slice(format!("data: {}\n\n", c).as_bytes());
@@ -912,7 +1000,11 @@ fn stream_response(
                 release(&mut st);
                 st.done = true;
                 let mut out = Vec::<u8>::new();
-                if st.fmt != "openai" && !st.saw_done {
+                if st.fmt == "codex" && !st.codex.finish_sent {
+                    let fin = crate::codex::finish_chunk(&mut st.codex, &st.model);
+                    out.extend_from_slice(format!("data: {}\n\n", fin).as_bytes());
+                }
+                if st.fmt != "openai" && st.fmt != "codex" && !st.saw_done {
                     out.extend_from_slice(format!("data: {}\n\n", translate::openai_chunk_done(&st.model, &st.id)).as_bytes());
                 }
                 if !st.saw_done {

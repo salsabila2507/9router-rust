@@ -275,6 +275,18 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <button class="secondary" onclick="mistralConnect()">Connect via device code</button>
       <div id="mvState" class="hint"></div>
       <pre id="mvLog" class="hidden"></pre>
+      <h3 style="margin-top:26px">OpenAI Codex (OIDC + PKCE)</h3>
+      <p class="hint">Login ChatGPT/Codex resmi. Callback di <code>localhost:1455/auth/callback</code> — tunnel dulu bila perlu: <code>ssh -L 1455:localhost:1455 ubuntu@&lt;server&gt;</code>, atau tempel URL callback-nya di bawah.</p>
+      <div class="formrow">
+        <div class="field"><label>Nama koneksi</label><input id="cxName" placeholder="Codex (opsional)"></div>
+        <button class="blue" onclick="codexAuthCode()">Connect OpenAI Codex</button>
+      </div>
+      <div id="cxState" class="hint"></div>
+      <div class="formrow">
+        <div class="field" style="flex:1"><label>Callback URL Codex</label><input id="cxCallbackUrl" placeholder="http://localhost:1455/auth/callback?code=…&state=…" style="width:100%"></div>
+        <button class="secondary" onclick="codexExchange()">Selesaikan dari callback URL</button>
+      </div>
+      <pre id="cxLog" class="hidden"></pre>
     </section>
 
     <!-- ===== Models ===== -->
@@ -689,8 +701,8 @@ function renderConns(){
   w.innerHTML = `<table><thead><tr><th>Provider</th><th>Nama</th><th>Tipe</th><th>Kredensial</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${
     S.connections.map(c => {
       const cred = c.data?.apiKey || c.data?.accessToken || c.data?.idToken || '';
-      const isMistral = c.provider === 'mistral-oauth';
-      return `<tr><td><b>${esc(c.provider)}</b></td><td>${esc(c.name||c.email||'-')}</td><td>${badgeAuth(c.authType)}</td><td><code>${esc(mask(cred))}</code></td><td><span class="badge ${c.isActive==1?'on':'off'}">${c.isActive==1?'aktif':'nonaktif'}</span>${c.data?.requiresRelogin?' <span class="badge off">perlu re-login</span>':''}</td><td style="white-space:nowrap"><button class="small blue" onclick="testConn('${esc(c.provider)}','${esc(c.id)}')">Tes</button> ${isMistral ? `<button class="small pink" onclick="refreshMistral('${esc(c.id)}')">Refresh token</button>` : ''} <button class="danger small" onclick="delItem('/api/connections/${esc(c.id)}','koneksi')">Hapus</button></td></tr>`;
+      const isMistral = c.provider === 'mistral-oauth' || c.provider === 'codex';
+      return `<tr><td><b>${esc(c.provider)}</b></td><td>${esc(c.name||c.email||'-')}</td><td>${badgeAuth(c.authType)}</td><td><code>${esc(mask(cred))}</code></td><td><span class="badge ${c.isActive==1?'on':'off'}">${c.isActive==1?'aktif':'nonaktif'}</span>${c.data?.requiresRelogin?' <span class="badge off">perlu re-login</span>':''}</td><td style="white-space:nowrap"><button class="small blue" onclick="testConn('${esc(c.provider)}','${esc(c.id)}')">Tes</button> ${isMistral ? `<button class="small pink" onclick="refreshConn('${esc(c.provider)}','${esc(c.id)}')">Refresh token</button>` : ''} <button class="danger small" onclick="delItem('/api/connections/${esc(c.id)}','koneksi')">Hapus</button></td></tr>`;
     }).join('')
   }</tbody></table>`;
 }
@@ -712,6 +724,13 @@ async function testConn(provider, connectionId){
   const r = await api('/api/test-connection', {method:'POST', body: JSON.stringify(body)});
   if(r.ok) toast('Tes ' + provider + ': OK (HTTP ' + r.status + ')');
   else toast('Tes ' + provider + ' gagal: ' + (r.error || ('HTTP ' + r.status)), false);
+}
+async function refreshConn(provider, id){
+  toast('Merefresh token ' + provider + '…');
+  const path = provider === 'codex' ? '/api/connections/' + id + '/codex/refresh' : '/api/connections/' + id + '/mistral/refresh';
+  const r = await api(path, {method:'POST', body: JSON.stringify({})});
+  if(r.status === 'ok'){ toast('Token ' + provider + ' berhasil direfresh'); await loadAll(); }
+  else toast('Refresh gagal: ' + (r.error || 'error'), false);
 }
 async function refreshMistral(id){
   toast('Merefresh token Mistral…');
@@ -1234,6 +1253,27 @@ async function mistralExchange(){
   } else {
     $('mvPkceState').innerHTML = '<b style="color:var(--err)">Gagal: ' + esc(r.error || 'error') + '</b> — ulangi Connect untuk sesi baru.';
     $('mvPkceLog').textContent = JSON.stringify(r, null, 1);
+  }
+}
+/* ---------- OAuth Codex: auth-code + PKCE ---------- */
+async function codexAuthCode(){
+  $('cxLog').classList.remove('hidden'); $('cxLog').textContent = 'Meminta authorization URL Codex…';
+  const r = await api('/api/oauth/codex/auth-url');
+  if(!r.url){ $('cxLog').textContent = 'Gagal: ' + JSON.stringify(r); return; }
+  $('cxState').innerHTML = 'Login di tab baru yang terbuka. Setelah approve, browser menuju localhost:1455 — bila halaman callback tidak termuat, salin URL dari address bar dan tempel di bawah.';
+  $('cxLog').textContent = 'Sesi PKCE aktif (10 menit). Redirect: ' + (r.redirect_uri || '');
+  window.open(r.url, '_blank');
+}
+async function codexExchange(){
+  const r = await api('/api/oauth/codex/exchange', {method:'POST', body: JSON.stringify({callbackUrl: $('cxCallbackUrl').value, name: $('cxName').value})});
+  $('cxLog').classList.remove('hidden');
+  if(r.status === 'ok'){
+    $('cxState').innerHTML = '<b style="color:var(--ok)">Terhubung via OIDC Codex.</b>';
+    $('cxLog').textContent = JSON.stringify(r.connection, null, 1);
+    toast('OpenAI Codex terhubung'); await loadAll();
+  } else {
+    $('cxState').innerHTML = '<b style="color:var(--err)">Gagal: ' + esc(r.error || 'error') + '</b> — ulangi Connect untuk sesi baru.';
+    $('cxLog').textContent = JSON.stringify(r, null, 1);
   }
 }
 /* ---------- OAuth Mistral: device code (fallback) ---------- */

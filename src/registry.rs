@@ -24,7 +24,9 @@ pub fn canonical_provider(id: &str) -> String {
 pub fn detect_format(base_url: &str, provider_id: &str) -> String {
     let b = base_url.to_lowercase();
     let p = provider_id.to_lowercase();
-    if b.contains("anthropic.com") || p.contains("anthropic") || p.contains("claude") {
+    if p == "codex" || b.contains("/backend-api/codex") {
+        "codex".into()
+    } else if b.contains("anthropic.com") || p.contains("anthropic") || p.contains("claude") {
         "claude".into()
     } else if b.contains("generativelanguage") || b.contains("googleapis.com") || p == "gemini" || p == "google" {
         "gemini".into()
@@ -49,6 +51,9 @@ pub fn base_of(full: &str) -> String {
 pub fn chat_url(base: &str, format: &str, upstream_model: &str) -> String {
     let b = base.trim_end_matches('/');
     match format {
+        "codex" => {
+            if b.ends_with("/responses") { b.to_string() } else { format!("{b}/responses") }
+        }
         "claude" => {
             if b.ends_with("/v1") { format!("{b}/messages") } else { format!("{b}/v1/messages") }
         }
