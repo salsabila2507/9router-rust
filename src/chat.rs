@@ -330,6 +330,9 @@ fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, ups
             url = registry::chat_url(&up.url.clone(), "codex", upstream_model);
             let session = conn["id"].as_str().unwrap_or("default").to_string();
             let (cx_body, lite_no_search) = crate::codex::openai_to_responses(req, upstream_model, &session);
+            if std::env::var("CODEX_DEBUG").is_ok() {
+                eprintln!("CODEX DEBUG body: {}", serde_json::to_string(&cx_body).unwrap_or_default());
+            }
             body = cx_body;
             rb = client.post(&url);
             for (k, v) in crate::codex::codex_headers(conn, &session, lite_no_search) {

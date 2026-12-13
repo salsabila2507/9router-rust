@@ -440,7 +440,7 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Ok(c) => c,
             Err(e) => return (StatusCode::OK, Json(json!({"ok":false,"error":e}))).into_response(),
         };
-        let mut rb = s.client.get("https://chatgpt.com/backend-api/codex/models");
+        let mut rb = s.client.get("https://chatgpt.com/backend-api/codex/models?client_version=0.167.1");
         for (k, v) in crate::codex::codex_headers(&conn, "", false) {
             if k != "content-type" { rb = rb.header(k, v); }
         }

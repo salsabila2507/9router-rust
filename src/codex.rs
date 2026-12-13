@@ -522,7 +522,8 @@ pub fn codex_headers(conn: &Value, session_id: &str, lite_without_search: bool) 
         ("User-Agent".to_string(), format!("codex_cli_rs/{CLI_VERSION}")),
         ("version".to_string(), CLI_VERSION.to_string()),
         ("session_id".to_string(), if session_id.is_empty() { conn["id"].as_str().unwrap_or("default").to_string() } else { session_id.to_string() }),
-        ("content-type".to_string(), "application/json".to_string()),
+        // content-type diset sekali oleh wrapper .json() di build_request —
+        // header dobel dengan nilai sama ditolak backend ("Unsupported content type").
     ];
     let psd = &plain["providerSpecificData"];
     let account_id = psd["workspaceId"].as_str().or_else(|| psd["chatgptAccountId"].as_str()).or_else(|| psd["accountId"].as_str()).unwrap_or("");
