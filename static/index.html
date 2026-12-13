@@ -20,6 +20,7 @@ nav button{margin-right:6px}
 <button class="secondary" onclick="show('keys')">API Keys</button>
 <button class="secondary" onclick="show('inject')">Injection</button>
 <button class="secondary" onclick="show('usage')">Usage</button>
+<button class="secondary" onclick="show('oauth')">OAuth</button>
 </nav></header>
 <main>
 <div id="login" class="card">
@@ -69,6 +70,15 @@ nav button{margin-right:6px}
 <textarea id="injTurns" rows="3" cols="80" placeholder='chat mode: [{"role":"user","content":"..."},{"role":"assistant","content":"..."}]'></textarea><br>
 <button onclick="addInj()">Simpan injection</button>
 <pre id="injections"></pre></section>
+
+<section id="sec-oauth" class="card hidden"><h3>OAuth — Mistral Vibe (device code)</h3>
+<p>Login Mistral tanpa password di sini: klik Connect, buka link verifikasi, login di situs Mistral, lalu halaman ini otomatis menyelesaikan koneksi (browser polling token, bukan authorization-code).</p>
+<input id="mvName" placeholder="nama koneksi (opsional)">
+<button onclick="mistralConnect()">Connect Mistral Vibe</button>
+<div id="mvState" style="margin-top:10px"></div>
+<pre id="mvLog"></pre>
+<p style="opacity:.75">Model: mistral-large-latest, mistral-medium-latest, mistral-small-latest, zai-glm-5-4, zai-glm-5-3, zai-glm-5-3-flash, deepseek-v4-1-flash-1017, magistral-*, ministral-*, codestral-latest (+ id arbitrer). Pakai sebagai <code>mistral-oauth/&lt;model&gt;</code> atau alias <code>mvibe/&lt;model&gt;</code>.</p>
+</section>
 
 <section id="sec-usage" class="card hidden"><h3>Usage</h3>
 <button class="secondary" onclick="loadUsage()">Refresh</button>
@@ -126,5 +136,30 @@ async function addInj(){
   await api('/api/injections',{method:'POST',body:JSON.stringify(body)}); loadInjections();
 }
 async function loadUsage(){ const r=await api('/api/usage'); document.getElementById('usage').textContent=JSON.stringify(r,null,1); }
+let mvTimer=null;
+async function mistralConnect(){
+  clearInterval(mvTimer);
+  mvLog.textContent='meminta device code...';
+  const dc = await api('/api/oauth/mistral/device-code');
+  if(!dc.device_code){ mvLog.textContent='gagal: '+JSON.stringify(dc); return; }
+  const url = dc.verification_uri_complete || dc.verification_uri;
+  mvState.innerHTML = 'Buka <a href="'+url+'" target="_blank" style="color:#58a6ff">'+url+'</a><br>Kode: <b>'+(dc.user_code||'')+'</b> — setelah login di Mistral, koneksi dibuat otomatis.';
+  mvLog.textContent='user_code: '+(dc.user_code||'')+'\nmenunggu authorize...';
+  const intervalMs = Math.max(2, dc.interval||5)*1000;
+  mvTimer = setInterval(async()=>{
+    const r = await api('/api/oauth/mistral/poll',{method:'POST',body:JSON.stringify({deviceCode:dc.device_code, name:mvName.value})});
+    if(r.status==='ok'){
+      clearInterval(mvTimer);
+      mvState.innerHTML='<b style="color:#3fb950">Terhubung sebagai Mistral Vibe.</b> Coba model mistral-oauth/mistral-large-latest';
+      mvLog.textContent=JSON.stringify(r.connection,null,1);
+      loadConns();
+    } else if(r.status==='pending'){
+      mvLog.textContent='pending ('+(r.error||'')+')... menunggu kamu login di Mistral';
+    } else if(r.status==='fatal'){
+      clearInterval(mvTimer);
+      mvState.innerHTML='<b style="color:#f85149">Gagal: '+(r.error||'error')+'</b> — klik Connect lagi untuk kode baru.';
+    }
+  }, intervalMs);
+}
 if(TOK) enter();
 </script></body></html>

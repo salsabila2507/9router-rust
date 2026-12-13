@@ -7785,5 +7785,67 @@
   "baseUrl": "https://cloud.zed.dev/completions",
   "passthrough": true,
   "models": []
+ },
+ {
+  "id": "mistral-oauth",
+  "alias": "mvibe",
+  "authType": "oauth",
+  "category": "oauth",
+  "baseUrl": "https://api.mistral.ai/v1/chat/completions",
+  "passthrough": true,
+  "models": [
+   {
+    "id": "mistral-large-latest",
+    "name": "Mistral Large 4"
+   },
+   {
+    "id": "mistral-medium-latest",
+    "name": "Mistral Medium 3.5"
+   },
+   {
+    "id": "mistral-small-latest",
+    "name": "Mistral Small 4"
+   },
+   {
+    "id": "zai-glm-5-4",
+    "name": "ZAI GLM 5.4"
+   },
+   {
+    "id": "zai-glm-5-3",
+    "name": "ZAI GLM 5.3"
+   },
+   {
+    "id": "zai-glm-5-3-flash",
+    "name": "ZAI GLM 5.3 Flash"
+   },
+   {
+    "id": "deepseek-v4-1-flash-1017",
+    "name": "DeepSeek V4.1 Flash 1017"
+   },
+   {
+    "id": "magistral-medium-latest",
+    "name": "Magistral Medium"
+   },
+   {
+    "id": "magistral-small-latest",
+    "name": "Magistral Small"
+   },
+   {
+    "id": "ministral-14b-latest",
+    "name": "Ministral 14B"
+   },
+   {
+    "id": "ministral-8b-latest",
+    "name": "Ministral 8B"
+   },
+   {
+    "id": "ministral-3b-latest",
+    "name": "Ministral 3B"
+   },
+   {
+    "id": "codestral-latest",
+    "name": "Codestral"
+   }
+  ]
  }
 ]

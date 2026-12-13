@@ -1,6 +1,7 @@
 mod chat;
 mod dashboard;
 mod db;
+mod mistral;
 mod registry;
 mod translate;
 
@@ -51,6 +52,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/settings", get(dashboard::get_settings).put(dashboard::put_settings))
         .route("/api/usage", get(dashboard::usage))
         .route("/api/test-connection", post(dashboard::test_connection))
+        .route("/api/oauth/mistral/device-code", get(dashboard::mistral_device_code))
+        .route("/api/oauth/mistral/poll", post(dashboard::mistral_poll))
+        .route("/api/connections/{id}/mistral/refresh", post(dashboard::mistral_refresh_conn))
         // Dashboard statis
         .route("/", get(|| async { axum::response::Html(include_str!("../static/index.html")) }))
         .layer(CorsLayer::permissive())

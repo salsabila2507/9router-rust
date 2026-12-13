@@ -19,3 +19,4 @@ futures-util = "0.3"
 tower-http = { version = "0.6", features = ["cors"] }
 anyhow = "1"
 bytes = "1"
+aes-gcm = "0.10"

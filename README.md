@@ -38,6 +38,17 @@ Env: `PORT` (default 20127), `DATA_DIR` (default `./data`), `DATABASE_PATH`,
   combos CRUD, api-keys CRUD, injections CRUD, settings, usage, test-connection,
   login berbasis `INITIAL_PASSWORD` + token HMAC.
 - **Dashboard UI** statis fungsional (vanilla JS) di `/`.
+- **Mistral Vibe (`mistral-oauth`, alias `mvibe`)**: OIDC Device Code (RFC 8628,
+  public client resmi mistral-vibe `829da7e7-628f-4795-829a-8cca609c76d4`),
+  tenant discovery org/workspace, inference dengan Bearer id_token + header
+  tenant + seat attribution (user-agent/x-affinity/metadata `vibe_client`),
+  body strict (thinking/reasoning/client_metadata dibuang), refresh otomatis
+  (buffer 5 menit + retry sekali saat 401, terdedup, `invalid_grant` →
+  tandai perlu re-login), token terenkripsi AES-256-GCM at-rest dan ter-mask
+  di API. Daftar model: mistral-large/medium/small-latest, zai-glm-5-4/5-3/-flash,
+  deepseek-v4-1-flash-1017, magistral-*, ministral-*, codestral-latest (+ id arbitrer).
+  Catatan live: model yang tidak termasuk tier langganan akun dibalas upstream
+  `403 tier_not_allowed` — itu keputusan billing akun, bukan error transport.
 - Skema SQLite memakai nama tabel/kolom yang sama dengan skema asli
   (`providerConnections`, `providerNodes`, `apiKeys`, `combos`, `settings`,
   `usageHistory`, ...v9) sehingga data lama bisa dipakai ulang sebagian besar.

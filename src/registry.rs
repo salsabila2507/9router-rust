@@ -10,6 +10,15 @@ pub fn find_provider(id: &str) -> Option<Value> {
     all_providers().into_iter().find(|p| p["id"] == id || p["alias"] == id)
 }
 
+/// Kanonikalisasi id/alias provider ke id resminya ("mvibe" -> "mistral-oauth"),
+/// supaya lookup koneksi memakai provider id yang konsisten dengan DB.
+pub fn canonical_provider(id: &str) -> String {
+    match find_provider(id) {
+        Some(p) => p["id"].as_str().unwrap_or(id).to_string(),
+        None => id.to_string(),
+    }
+}
+
 /// Deteksi format upstream dari baseUrl/override eksplisit.
 /// "openai" | "claude" | "gemini"
 pub fn detect_format(base_url: &str, provider_id: &str) -> String {

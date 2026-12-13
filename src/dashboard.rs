@@ -71,7 +71,91 @@ pub async fn list_providers(headers: HeaderMap) -> Response {
 
 pub async fn list_connections(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if !authed(&headers) { return deny(); }
-    (StatusCode::OK, Json(json!({"connections": s.db.list_connections(None)}))).into_response()
+    let mut conns = s.db.list_connections(None);
+    for c in &mut conns {
+        if c["provider"] == crate::mistral::PROVIDER_ID {
+            // token tidak pernah dikembalikan mentah ke dashboard (mask 4+4)
+            let plain = crate::mistral::decrypt_data(&c["data"]);
+            c["data"] = crate::mistral::mask_data(&plain);
+        }
+    }
+    (StatusCode::OK, Json(json!({"connections": conns}))).into_response()
+}
+
+fn masked_conn(s: &AppState, id: &str) -> Value {
+    match s.db.get_connection(id) {
+        Some(mut c) => {
+            let plain = crate::mistral::decrypt_data(&c["data"]);
+            c["data"] = crate::mistral::mask_data(&plain);
+            c
+        }
+        None => json!({}),
+    }
+}
+
+/// GET /api/oauth/mistral/device-code — mulai OIDC Device Code flow (RFC 8628).
+pub async fn mistral_device_code(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    match crate::mistral::request_device_code(&s.client).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+/// POST /api/oauth/mistral/poll {deviceCode, name?}
+/// pending (authorization_pending/slow_down) -> 202; fatal -> 400; sukses -> koneksi dibuat.
+pub async fn mistral_poll(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let device_code = body["deviceCode"].as_str().or_else(|| body["device_code"].as_str()).unwrap_or("").to_string();
+    if device_code.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"deviceCode wajib"}))).into_response();
+    }
+    match crate::mistral::poll_token(&s.client, &device_code).await {
+        crate::mistral::PollOutcome::Pending(why) => {
+            (StatusCode::ACCEPTED, Json(json!({"status":"pending","error":why}))).into_response()
+        }
+        crate::mistral::PollOutcome::Fatal(e) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":e}))).into_response()
+        }
+        crate::mistral::PollOutcome::Success(tokens) => {
+            // tenant discovery best-effort: gagal -> kosong, login tetap sukses
+            let (org, ws) = crate::mistral::discover_tenant(&s.client, &tokens).await;
+            let data_plain = crate::mistral::map_tokens(&tokens, &org, &ws, crate::mistral::now_ms());
+            let email = data_plain["providerSpecificData"]["email"].as_str().unwrap_or("").to_string();
+            let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string())
+                .unwrap_or_else(|| if !email.is_empty() { email.clone() } else { "Mistral Vibe".to_string() });
+            let id = new_id();
+            let conn = json!({
+                "provider": crate::mistral::PROVIDER_ID,
+                "authType": "oauth",
+                "name": name,
+                "email": if email.is_empty() { Value::Null } else { json!(email) },
+                "priority": 0,
+                "isActive": 1,
+                "data": crate::mistral::encrypt_data(&data_plain),
+            });
+            match s.db.upsert_connection(&id, &conn) {
+                Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status":"fatal","error": e.to_string()}))).into_response(),
+            }
+        }
+    }
+}
+
+/// POST /api/connections/{id}/mistral/refresh — paksa refresh sekarang (atau tandai perlu re-login).
+pub async fn mistral_refresh_conn(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let conn = match s.db.get_connection(&id) {
+        Some(c) => c,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error":"koneksi tidak ditemukan"}))).into_response(),
+    };
+    if conn["provider"] != crate::mistral::PROVIDER_ID {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"bukan koneksi mistral-oauth"}))).into_response();
+    }
+    match crate::mistral::ensure_fresh(&s.db, &s.client, &conn, true).await {
+        Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response(),
+    }
 }
 
 pub async fn create_connection(State(s): State<AppState>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
@@ -223,6 +307,31 @@ pub async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Response {
 pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !authed(&headers) { return deny(); }
     let provider = body["provider"].as_str().unwrap_or("").to_string();
+    if provider == crate::mistral::PROVIDER_ID {
+        // Test Mistral: GET https://api.mistral.ai/v1/models dengan Bearer id_token (+refresh bila perlu)
+        let conn = body["connectionId"].as_str()
+            .and_then(|id| s.db.get_connection(id))
+            .or_else(|| s.db.active_connections(&provider).into_iter().next());
+        let conn = match conn {
+            Some(c) => c,
+            None => return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":"tidak ada koneksi mistral-oauth aktif"}))).into_response(),
+        };
+        let conn = match crate::mistral::ensure_fresh(&s.db, &s.client, &conn, false).await {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::OK, Json(json!({"ok":false,"error":e}))).into_response(),
+        };
+        let plain = crate::mistral::decrypt_data(&conn["data"]);
+        let mut rb = s.client.get(crate::mistral::MODELS_URL);
+        for (k, v) in crate::mistral::build_headers(&plain) { rb = rb.header(k, v); }
+        return match rb.send().await {
+            Ok(r) => {
+                let st = r.status().as_u16();
+                let txt = r.text().await.unwrap_or_default();
+                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+            }
+            Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
+        };
+    }
     let base_override = body["baseUrl"].as_str().unwrap_or("").to_string();
     let key = body["data"]["apiKey"].as_str().or_else(|| body["apiKey"].as_str()).unwrap_or("").to_string();
     let base = if !base_override.is_empty() { base_override.clone() }

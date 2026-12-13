@@ -199,7 +199,7 @@ fn resolve_targets(db: &Db, model: &str) -> Result<(Vec<Target>, Option<Value>),
 
 fn parse_target(db: &Db, s: &str) -> Target {
     if let Some(idx) = s.find('/') {
-        return Target { provider: s[..idx].to_string(), upstream_model: s[idx + 1..].to_string() };
+        return Target { provider: registry::canonical_provider(&s[..idx]), upstream_model: s[idx + 1..].to_string() };
     }
     // bare model: cari provider terdaftar yang punya model ini & punya koneksi aktif,
     // fallback registry saja.
@@ -247,7 +247,7 @@ fn conn_key(conn: &Value) -> String {
         .find_map(|k| conn["data"][k].as_str()).unwrap_or("").to_string()
 }
 
-fn build_request(client: &reqwest::Client, up: &Upstream, upstream_model: &str, req: &Value, conn: &Value, stream: bool) -> reqwest::RequestBuilder {
+fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, upstream_model: &str, req: &Value, conn: &Value, stream: bool) -> reqwest::RequestBuilder {
     let key = conn_key(conn);
     let mut body: Value;
     let url: String;
@@ -272,7 +272,15 @@ fn build_request(client: &reqwest::Client, up: &Upstream, upstream_model: &str, 
             body["model"] = json!(upstream_model);
             body["stream"] = json!(stream);
             rb = client.post(&url);
-            if conn["data"]["authStyle"] == "x-api-key" {
+            if provider_id == crate::mistral::PROVIDER_ID {
+                // Mistral Vibe: Authorization = id_token (+fallback access), header tenant dari kredensial tersimpan.
+                // Body strict: buang thinking/reasoning/client_metadata top-level.
+                crate::mistral::shape_mistral_body(&mut body);
+                let plain = crate::mistral::decrypt_data(&conn["data"]);
+                for (k, v) in crate::mistral::build_headers(&plain) {
+                    rb = rb.header(k, v);
+                }
+            } else if conn["data"]["authStyle"] == "x-api-key" {
                 if !key.is_empty() { rb = rb.header("x-api-key", &key); }
             } else if !key.is_empty() {
                 rb = rb.bearer_auth(&key);
@@ -323,6 +331,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             attempts.push(last_err.clone());
             continue;
         }
+        let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
             Some(u) => u,
             None => { last_err = format!("Provider '{}' has no baseUrl (executor khusus belum terport / node belum dibuat)", target.provider); attempts.push(last_err.clone()); continue; }
@@ -342,42 +351,67 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         }
         conns.sort_by_key(|c| c["priority"].as_i64().unwrap_or(0));
 
-        for conn in &conns {
-            let rb = build_request(&state.client, &up, &target.upstream_model, &req, conn, stream);
-            let resp = match rb.send().await {
-                Ok(r) => r,
-                Err(e) => { last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); continue; }
-            };
-            let status = resp.status();
-            if !status.is_success() {
-                let _ = status;
-                let txt = resp.text().await.unwrap_or_default();
-                last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
-                attempts.push(last_err.clone());
-                continue;
-            }
-            if !stream {
-                let v: Value = match resp.json().await {
-                    Ok(v) => v,
-                    Err(e) => { last_err = format!("{}: bad JSON ({e})", target.provider); attempts.push(last_err.clone()); continue; }
-                };
-                let translated = match up.format.as_str() {
-                    "claude" => translate::claude_to_openai(&v, &requested),
-                    "gemini" => translate::gemini_to_openai(&v, &requested),
-                    _ => { let mut x = v.clone(); x["model"] = json!(requested); x }
-                };
-                if up.format == "openai" && is_flaky_openai(&translated) {
-                    last_err = format!("{}: flaky empty response, failing over", target.provider);
+        for conn0 in &conns {
+            let mut conn = conn0.clone();
+            // Mistral Vibe: segarkan token sebelum expiry (buffer 5 menit), dedupe per refresh_token
+            if is_mistral {
+                if crate::mistral::requires_relogin(&conn) {
+                    last_err = format!("{}: koneksi perlu re-login (Mistral Vibe)", conn["id"]);
                     attempts.push(last_err.clone());
                     continue;
                 }
-                let pt = translated["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
-                let ct = translated["usage"]["completion_tokens"].as_i64().or_else(|| translated["usage"]["output_tokens"].as_i64()).unwrap_or(0);
-                state.db.log_usage(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id);
-                release_concurrent(&state, &caller);
-                return (StatusCode::OK, Json(translated)).into_response();
-            } else {
-                return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint);
+                match crate::mistral::ensure_fresh(&state.db, &state.client, &conn, false).await {
+                    Ok(c) => conn = c,
+                    Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
+                }
+            }
+
+            let mut attempt = 0;
+            'attempt_loop: loop {
+                attempt += 1;
+                let rb = build_request(&state.client, &up, &target.provider, &target.upstream_model, &req, &conn, stream);
+                let resp = match rb.send().await {
+                    Ok(r) => r,
+                    Err(e) => { last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); break 'attempt_loop; }
+                };
+                let status = resp.status();
+                if !status.is_success() {
+                    // Mistral: 401 -> paksa refresh sekali lalu retry koneksi yang sama
+                    if is_mistral && status.as_u16() == 401 && attempt == 1 {
+                        match crate::mistral::ensure_fresh(&state.db, &state.client, &conn, true).await {
+                            Ok(c) => { conn = c; continue 'attempt_loop; }
+                            Err(e) => { last_err = e; attempts.push(last_err.clone()); break 'attempt_loop; }
+                        }
+                    }
+                    let txt = resp.text().await.unwrap_or_default();
+                    last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
+                    attempts.push(last_err.clone());
+                    break 'attempt_loop;
+                }
+                if !stream {
+                    let v: Value = match resp.json().await {
+                        Ok(v) => v,
+                        Err(e) => { last_err = format!("{}: bad JSON ({e})", target.provider); attempts.push(last_err.clone()); break 'attempt_loop; }
+                    };
+                    let mut translated = match up.format.as_str() {
+                        "claude" => translate::claude_to_openai(&v, &requested),
+                        "gemini" => translate::gemini_to_openai(&v, &requested),
+                        _ => { let mut x = v.clone(); x["model"] = json!(requested); x }
+                    };
+                    if is_mistral { crate::mistral::normalize_openai_response(&mut translated); }
+                    if up.format == "openai" && is_flaky_openai(&translated) {
+                        last_err = format!("{}: flaky empty response, failing over", target.provider);
+                        attempts.push(last_err.clone());
+                        break 'attempt_loop;
+                    }
+                    let pt = translated["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
+                    let ct = translated["usage"]["completion_tokens"].as_i64().or_else(|| translated["usage"]["output_tokens"].as_i64()).unwrap_or(0);
+                    state.db.log_usage(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id);
+                    release_concurrent(&state, &caller);
+                    return (StatusCode::OK, Json(translated)).into_response();
+                } else {
+                    return stream_response(state.clone(), caller, resp, &up, target, conn["id"].as_str().unwrap_or("").to_string(), &requested, &request_id, endpoint);
+                }
             }
         }
     }
@@ -416,6 +450,7 @@ fn stream_response(
         db: Arc<Db>,
         limiter: Arc<Mutex<HashMap<String, RateState>>>,
         has_record: bool,
+        is_mistral: bool,
     }
 
     fn release(st: &mut S) {
@@ -448,6 +483,7 @@ fn stream_response(
         db: state.db.clone(),
         limiter: state.limiter.clone(),
         has_record: caller.key_record.is_some(),
+        is_mistral: target.provider == crate::mistral::PROVIDER_ID,
     };
 
     let s = futures_util::stream::unfold(init, |mut st: S| async move {
@@ -455,7 +491,7 @@ fn stream_response(
         match st.stream.next().await {
             Some(Ok(chunk)) => {
                 let raw_text = String::from_utf8_lossy(&chunk).to_string();
-                if st.fmt == "openai" {
+                if st.fmt == "openai" && !st.is_mistral {
                     // scan usage + DONE dari chunk ini (passthrough apa adanya)
                     for line in raw_text.lines() {
                         let line = line.trim();
@@ -481,7 +517,7 @@ fn stream_response(
                     let content = line.trim_end();
                     let Some(payload) = content.strip_prefix("data:") else { continue };
                     let payload = payload.trim();
-                    if payload == "[DONE]" { continue; }
+                    if payload == "[DONE]" { st.saw_done = true; continue; }
                     let Ok(parsed) = serde_json::from_str::<Value>(payload) else { continue };
                     if st.fmt == "claude" {
                         if parsed["type"] == "message_stop" {
@@ -495,6 +531,14 @@ fn stream_response(
                             st.pt = u["input_tokens"].as_i64().unwrap_or(st.pt);
                             st.ct = u["output_tokens"].as_i64().unwrap_or(st.ct);
                         }
+                    } else if st.fmt == "openai" {
+                        // Mistral streaming: content bertipe thinking/text parts -> string OpenAI
+                        if let Some(u) = parsed.get("usage") {
+                            st.pt = u["prompt_tokens"].as_i64().unwrap_or(st.pt);
+                            st.ct = u["completion_tokens"].as_i64().unwrap_or(st.ct);
+                        }
+                        let c = crate::mistral::transform_stream_chunk(&parsed);
+                        out.extend_from_slice(format!("data: {}\n\n", c).as_bytes());
                     } else if st.fmt == "gemini" {
                         if let Some(c) = translate::gemini_stream_chunk(&parsed, &st.model, &st.id) {
                             out.extend_from_slice(format!("data: {}\n\n", c).as_bytes());
