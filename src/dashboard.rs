@@ -1032,10 +1032,14 @@ pub async fn glm_poll(State(s): State<AppState>, headers: HeaderMap, Json(body):
                 Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status":"fatal","error": e.to_string()}))).into_response(),
             }
         }
-        crate::glm::PollOutcome::Ready { plan_key, business_token, jwt_token, zai_refresh, zai_token, user } => {
+        crate::glm::PollOutcome::Ready { plan_key, pat_expires_at, pat_api_key_id, pat_org, pat_proj, business_token, jwt_token, zai_refresh, zai_token, user } => {
             s.pkce_sessions.lock().unwrap().remove(&device_code);
             let (mut data_plain, email) = crate::glm::map_tokens(&plan_key, &jwt_token, &business_token, &zai_refresh, &user);
             data_plain["providerSpecificData"]["zaiAccessToken"] = json!(zai_token);
+            if let Some(exp) = pat_expires_at { data_plain["expiresAt"] = json!(exp); }
+            if !pat_api_key_id.is_empty() { data_plain["providerSpecificData"]["patApiKeyId"] = json!(pat_api_key_id); }
+            if !pat_org.is_empty() { data_plain["providerSpecificData"]["patOrganizationId"] = json!(pat_org); }
+            if !pat_proj.is_empty() { data_plain["providerSpecificData"]["patProjectId"] = json!(pat_proj); }
             let user_id = data_plain["providerSpecificData"]["userId"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string())
                 .or_else(|| user["name"].as_str().map(|x| x.to_string()))
@@ -1081,18 +1085,29 @@ pub async fn glm_remint(State(s): State<AppState>, headers: HeaderMap, Path(id):
     let plain = crate::mistral::decrypt_data(&conn["data"]);
     let zai_token = plain["providerSpecificData"]["zaiAccessToken"].as_str().unwrap_or("").to_string();
     let business = plain["providerSpecificData"]["zaiBusinessToken"].as_str().unwrap_or("").to_string();
-    let minted = if !business.is_empty() {
-        crate::glm::mint_with_business(&s.client, &business).await
+    let minted_res: Result<crate::glm::Minted, String> = if !business.is_empty() {
+        let pat_id = plain["providerSpecificData"]["patApiKeyId"].as_str().unwrap_or("").to_string();
+        let org = plain["providerSpecificData"]["patOrganizationId"].as_str().unwrap_or("").to_string();
+        let proj = plain["providerSpecificData"]["patProjectId"].as_str().unwrap_or("").to_string();
+        if !pat_id.is_empty() && !org.is_empty() && !proj.is_empty() {
+            crate::glm::issue_pat(&s.client, &business, &org, &proj, &pat_id).await
+        } else {
+            crate::glm::resolve_coding_plan_key(&s.client, &zai_token).await.map(|(m, _b)| m)
+        }
     } else if !zai_token.is_empty() {
-        crate::glm::resolve_coding_plan_key(&s.client, &zai_token).await.map(|(k, _b)| k)
+        crate::glm::resolve_coding_plan_key(&s.client, &zai_token).await.map(|(m, _b)| m)
     } else {
         Err("token ZAI mentah tidak ditemukan — connect ulang".to_string())
     };
-    match minted {
-        Ok(plan_key) => {
+    match minted_res {
+        Ok(minted) => {
             let mut stored = conn.clone();
             let mut data = plain.clone();
-            data["accessToken"] = json!(plan_key);
+            data["accessToken"] = json!(minted.token);
+            if let Some(exp) = minted.expires_at_ms { data["expiresAt"] = json!(exp); }
+            if !minted.api_key_id.is_empty() { data["providerSpecificData"]["patApiKeyId"] = json!(minted.api_key_id); }
+            if !minted.organization_id.is_empty() { data["providerSpecificData"]["patOrganizationId"] = json!(minted.organization_id); }
+            if !minted.project_id.is_empty() { data["providerSpecificData"]["patProjectId"] = json!(minted.project_id); }
             if let Some(o) = data.as_object_mut() { o.remove("requiresMint"); }
             stored["data"] = crate::mistral::encrypt_data(&data);
             match s.db.upsert_connection(&id, &stored) {

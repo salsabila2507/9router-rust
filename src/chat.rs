@@ -717,7 +717,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         for conn0 in &conns {
             let mut conn = conn0.clone();
             if is_glm {
-                match crate::glm::ensure_fresh_plain(&conn) {
+                match crate::glm::ensure_fresh_glm(&state.db, &state.client, &conn, false).await {
                     Ok(c) => conn = c,
                     Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
                 }
@@ -763,8 +763,10 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 if !status.is_success() {
                     health_fail(&state, conn["id"].as_str().unwrap_or(""));
                     // Mistral/Codex: 401 -> paksa refresh sekali lalu retry koneksi yang sama
-                    if (is_mistral || is_codex || is_claude) && status.as_u16() == 401 && attempt == 1 {
-                        let refreshed = if is_claude {
+                    if (is_mistral || is_codex || is_claude || is_glm) && status.as_u16() == 401 && attempt == 1 {
+                        let refreshed = if is_glm {
+                            crate::glm::ensure_fresh_glm(&state.db, &state.client, &conn, true).await
+                        } else if is_claude {
                             crate::anthropic::ensure_fresh(&state.db, &state.client, &conn, true).await
                         } else if is_codex {
                             crate::codex::ensure_fresh(&state.db, &state.client, &conn, true).await

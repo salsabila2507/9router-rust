@@ -15,6 +15,18 @@ pub const BUSINESS_LOGIN_URL: &str = "https://api.z.ai/api/auth/z/login";
 pub const API_BASE_URL: &str = "https://api.z.ai";
 pub const PLAN_API_KEY_NAME: &str = "zcode-api-key";
 pub const OPENAI_BASE_URL: &str = "https://api.z.ai/api/coding/paas/v4/chat/completions";
+pub const ZCODE_VERSION: &str = "3.2.2";
+pub const PAT_REFRESH_LEAD_MS: i64 = 120_000;
+
+#[derive(Debug, Clone)]
+pub struct Minted {
+    pub token: String,
+    pub expires_at_ms: Option<i64>,
+    pub api_key_id: String,
+    pub organization_id: String,
+    pub project_id: String,
+    pub via_pat: bool,
+}
 
 pub fn init_body() -> Value {
     json!({"provider": "zai"})
@@ -121,10 +133,63 @@ async fn try_copy(client: &reqwest::Client, url: &str, business: &str, method_po
 /// business JWT -> coding-plan key "apiKey.secretKey".
 /// Langkah copy dicoba dalam beberapa bentuk (GET/POST, host api/chat, field id)
 /// karena endpoint copy di API bisnis berubah-ubah antar versi.
-pub async fn resolve_coding_plan_key(client: &reqwest::Client, zai_token: &str) -> Result<(String, String), String> {
+/// Issue PAT langsung ke key yang sudah diketahui lokasinya (tanpa list ulang).
+pub async fn issue_pat(client: &reqwest::Client, business: &str, org_id: &str, proj_id: &str, api_key_id: &str) -> Result<Minted, String> {
+    let url = format!("{API_BASE_URL}/api/biz/v1/organization/{org_id}/projects/{proj_id}/api_keys/{}/access_tokens", urlencode(api_key_id));
+    let resp = client.post(&url)
+        .bearer_auth(business)
+        .header("Content-Type", "application/json")
+        .json(&json!({"clientType": "zcode", "clientVersion": ZCODE_VERSION}))
+        .send().await.map_err(|e| format!("PAT issue failed: {e}"))?;
+    let status = resp.status();
+    let v: Value = resp.json().await.map_err(|e| format!("PAT issue bad JSON: {e}"))?;
+    if !is_success_code(&v["code"]) || v["success"].as_bool() == Some(false) {
+        return Err(format!("PAT issue HTTP {status}: {}", v["msg"].as_str().unwrap_or("")));
+    }
+    let data = &v["data"];
+    if data["enable"].as_bool() == Some(false) {
+        return Err("project_token_disabled".into());
+    }
+    let token = data["accessToken"].as_str().unwrap_or("").trim().to_string();
+    if token.is_empty() {
+        return Err("project_token_invalid_response".into());
+    }
+    let exp_raw = data["expiresAt"].as_i64().unwrap_or(0);
+    let exp_ms = if exp_raw > 1_000_000_000_000 { Some(exp_raw) } else if exp_raw > 0 { Some(exp_raw * 1000) } else { None };
+    Ok(Minted { token, expires_at_ms: exp_ms, api_key_id: api_key_id.to_string(), organization_id: org_id.to_string(), project_id: proj_id.to_string(), via_pat: true })
+}
+
+pub async fn resolve_coding_plan_key(client: &reqwest::Client, zai_token: &str) -> Result<(Minted, String), String> {
     let business = exchange_business_token(client, zai_token).await?;
-    let minted = mint_with_business(client, &business).await?;
-    Ok((minted, business))
+    match mint_pat(client, &business).await {
+        Ok(m) => Ok((m, business)),
+        Err(pat_err) => {
+            // Fallback alur lama (copy secret) untuk akun yang PAT-nya belum tersedia
+            match mint_with_business(client, &business).await {
+                Ok(key) => Ok((Minted { token: key, expires_at_ms: None, api_key_id: String::new(), organization_id: String::new(), project_id: String::new(), via_pat: false }, business)),
+                Err(copy_err) => Err(format!("PAT: {pat_err}; copy: {copy_err}")),
+            }
+        }
+    }
+}
+
+/// Alur baru ZCode: customerInfo -> lokasi key -> POST access_tokens (PAT).
+pub async fn mint_pat(client: &reqwest::Client, business: &str) -> Result<Minted, String> {
+    let customer = fetch_business_json(client, &format!("{API_BASE_URL}/api/biz/customer/getCustomerInfo"), Some(business), None, "customer info").await?;
+    let (org_id, proj_id) = pick_org_and_project(&customer)
+        .ok_or_else(|| "Unable to resolve Z.ai organization and project for the coding plan".to_string())?;
+    let list_url = format!("{API_BASE_URL}/api/biz/v1/organization/{org_id}/projects/{proj_id}/api_keys");
+    let keys = fetch_business_json(client, &list_url, Some(business), None, "api keys").await.unwrap_or(json!([]));
+    let mut entry: Option<Value> = keys.as_array().and_then(|a| a.iter().find(|i| i["name"] == PLAN_API_KEY_NAME).cloned());
+    if entry.is_none() {
+        entry = Some(fetch_business_json(client, &list_url, Some(business), Some(json!({"name": PLAN_API_KEY_NAME, "usageScene": 1})), "api key create").await?);
+    }
+    let entry = entry.ok_or_else(|| "Z.ai api_keys response is missing apiKey".to_string())?;
+    let api_key_id = entry["apiKey"].as_str().unwrap_or("").trim().to_string();
+    if api_key_id.is_empty() {
+        return Err("Z.ai api_keys response is missing apiKey".into());
+    }
+    issue_pat(client, business, &org_id, &proj_id, &api_key_id).await
 }
 
 pub async fn mint_with_business(client: &reqwest::Client, business: &str) -> Result<String, String> {
@@ -170,7 +235,7 @@ pub async fn mint_with_business(client: &reqwest::Client, business: &str) -> Res
 
 pub enum PollOutcome {
     Pending,
-    Ready { plan_key: String, business_token: String, jwt_token: String, zai_refresh: String, zai_token: String, user: Value },
+    Ready { plan_key: String, pat_expires_at: Option<i64>, pat_api_key_id: String, pat_org: String, pat_proj: String, business_token: String, jwt_token: String, zai_refresh: String, zai_token: String, user: Value },
     Partial { zai_token: String, jwt_token: String, business_token: String, zai_refresh: String, user: Value, error: String },
     Fatal(String),
 }
@@ -210,8 +275,12 @@ pub async fn poll_once(client: &reqwest::Client, poll_token: &str, flow_id: &str
                 .unwrap_or("").to_string();
             let user_r = data["user"].clone();
             match resolve_coding_plan_key(client, &zai_token).await {
-                Ok((plan_key, business)) => PollOutcome::Ready {
-                    plan_key,
+                Ok((minted, business)) => PollOutcome::Ready {
+                    plan_key: minted.token,
+                    pat_expires_at: minted.expires_at_ms,
+                    pat_api_key_id: minted.api_key_id,
+                    pat_org: minted.organization_id,
+                    pat_proj: minted.project_id,
                     business_token: business,
                     jwt_token: jwt_token_r,
                     zai_refresh: zai_refresh_r,
@@ -249,8 +318,10 @@ pub fn map_tokens(plan_key: &str, jwt_token: &str, business_token: &str, zai_ref
     (data, email)
 }
 
-/// Tidak ada grant refresh untuk ZAI: token plan long-lived; hanya hormati tanda re-login.
-pub fn ensure_fresh_plain(conn: &Value) -> Result<Value, String> {
+/// Tidak ada grant refresh_token untuk ZAI. Token plan-key lama dipakai apa adanya;
+/// token PAT (dari mint_with_business jalur baru) di-remint pakai business token
+/// tersimpan bila mendekati expiry atau dipaksa (401).
+pub async fn ensure_fresh_glm(db: &Db, client: &reqwest::Client, conn: &Value, force: bool) -> Result<Value, String> {
     let plain = {
         let mut c = conn.clone();
         c["data"] = crate::mistral::decrypt_data(&c["data"]);
@@ -259,7 +330,54 @@ pub fn ensure_fresh_plain(conn: &Value) -> Result<Value, String> {
     if plain["data"]["requiresRelogin"].as_bool().unwrap_or(false) {
         return Err("glm: koneksi perlu re-login (tidak ada refresh grant)".into());
     }
-    Ok(plain)
+    let psd = &plain["data"]["providerSpecificData"];
+    let pat_key_id = psd["patApiKeyId"].as_str().unwrap_or("").to_string();
+    if pat_key_id.is_empty() {
+        // plan key klasik apiKey.secretKey — tanpa expiry pendek, pakai apa adanya
+        return Ok(plain);
+    }
+    let exp = plain["data"]["expiresAt"].as_i64().unwrap_or(0);
+    let now = crate::mistral::now_ms();
+    if !force && exp > now + PAT_REFRESH_LEAD_MS {
+        return Ok(plain);
+    }
+    // remint PAT: business token tersimpan, atau tukar ulang dari zaiAccessToken
+    let mut business = psd["zaiBusinessToken"].as_str().unwrap_or("").to_string();
+    if business.is_empty() {
+        let zai_token = psd["zaiAccessToken"].as_str().unwrap_or("").to_string();
+        if zai_token.is_empty() {
+            return Err("glm: token bisnis tidak tersedia — re-login diperlukan".into());
+        }
+        business = exchange_business_token(client, &zai_token).await?;
+    }
+    let org = psd["patOrganizationId"].as_str().unwrap_or("").to_string();
+    let proj = psd["patProjectId"].as_str().unwrap_or("").to_string();
+    let minted = if org.is_empty() || proj.is_empty() {
+        // lokasi tidak tersimpan: mint penuh dari business token
+        let (m, _b) = (mint_pat(client, &business).await?, business.clone());
+        m
+    } else {
+        issue_pat(client, &business, &org, &proj, &pat_key_id).await?
+    };
+    let mut c = plain;
+    c["data"]["accessToken"] = json!(minted.token);
+    if let Some(e) = minted.expires_at_ms { c["data"]["expiresAt"] = json!(e); }
+    c["data"]["providerSpecificData"]["zaiBusinessToken"] = json!(business);
+    if let Some(o) = c["data"].as_object_mut() { o.remove("requiresMint"); }
+    Ok(persist(db, &c))
+}
+
+fn persist(db: &Db, conn_plain: &Value) -> Value {
+    let mut stored = conn_plain.clone();
+    stored["data"] = crate::mistral::encrypt_data(&conn_plain["data"]);
+    if let Ok(v) = db.upsert_connection(conn_plain["id"].as_str().unwrap_or(""), &stored) {
+        let mut plain = v;
+        let dec = crate::mistral::decrypt_data(&plain["data"]);
+        plain["data"] = dec;
+        plain
+    } else {
+        conn_plain.clone()
+    }
 }
 
 pub fn relative_expires_in(expires_at: &Value, now_ms: i64) -> i64 {

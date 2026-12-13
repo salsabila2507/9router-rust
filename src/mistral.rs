@@ -379,41 +379,95 @@ fn decrypt_str(stored: &str, key: &[u8; 32]) -> String {
 
 const SECRET_FIELDS: [&str; 4] = ["accessToken", "refreshToken", "idToken", "apiKey"];
 
-pub fn encrypt_fields_with(data: &Value, key: &[u8; 32]) -> Value {
-    let mut out = data.clone();
-    for f in SECRET_FIELDS {
-        if let Some(s) = out[f].as_str() {
-            if !s.is_empty() && !s.starts_with(ENC_PREFIX) {
-                out[f] = json!(encrypt_str(s, key));
+fn is_secret_key(k: &str) -> bool {
+    SECRET_FIELDS.contains(&k)
+        || k.ends_with("Token")
+        || k.to_lowercase().contains("secret")
+        || k == "token"
+}
+
+fn encrypt_walk(v: &mut Value, key: &[u8; 32]) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                let is_secret = is_secret_key(k);
+                encrypt_walk(val, key);
+                if is_secret {
+                    if let Some(s) = val.as_str().map(|s| s.to_string()) {
+                        if !s.is_empty() && !s.starts_with(ENC_PREFIX) {
+                            *val = json!(encrypt_str(&s, key));
+                        }
+                    }
+                }
             }
         }
+        Value::Array(arr) => for item in arr.iter_mut() { encrypt_walk(item, key); },
+        _ => {}
     }
+}
+
+fn decrypt_walk(v: &mut Value, key: &[u8; 32]) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                let is_secret = is_secret_key(k);
+                decrypt_walk(val, key);
+                if is_secret {
+                    if let Some(s) = val.as_str().map(|s| s.to_string()) {
+                        if s.starts_with(ENC_PREFIX) {
+                            *val = json!(decrypt_str(&s, key));
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => for item in arr.iter_mut() { decrypt_walk(item, key); },
+        _ => {}
+    }
+}
+
+pub fn encrypt_fields_with(data: &Value, key: &[u8; 32]) -> Value {
+    let mut out = data.clone();
+    encrypt_walk(&mut out, key);
     out
 }
 
 pub fn decrypt_fields_with(data: &Value, key: &[u8; 32]) -> Value {
     let mut out = data.clone();
-    for f in SECRET_FIELDS {
-        if let Some(s) = out[f].as_str() {
-            if s.starts_with(ENC_PREFIX) {
-                out[f] = json!(decrypt_str(s, key));
-            }
-        }
-    }
+    decrypt_walk(&mut out, key);
     out
 }
 
 pub fn encrypt_data(data: &Value) -> Value { encrypt_fields_with(data, &derive_key(&credential_passphrase())) }
 pub fn decrypt_data(data: &Value) -> Value { decrypt_fields_with(data, &derive_key(&credential_passphrase())) }
 
-/// Versi data aman-tampil: token di-mask (4+4), tidak pernah mengembalikan mentah.
+fn mask_walk(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                let secret = is_secret_key(k);
+                mask_walk(val);
+                if secret {
+                    if let Some(s) = val.as_str().map(|s| s.to_string()) {
+                        if !s.is_empty() && !s.starts_with(ENC_PREFIX) {
+                            *val = json!(mask_token(&s));
+                        } else if s.starts_with(ENC_PREFIX) {
+                            *val = json!(mask_token(&s));
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => for item in arr.iter_mut() { mask_walk(item); },
+        _ => {}
+    }
+}
+
+/// Versi data aman-tampil: token di-mask (4+4) secara rekursif (termasuk psd bersarang),
+/// tidak pernah mengembalikan mentah.
 pub fn mask_data(data_plain: &Value) -> Value {
     let mut out = data_plain.clone();
-    for f in SECRET_FIELDS {
-        if let Some(s) = out[f].as_str() {
-            if !s.is_empty() { out[f] = json!(mask_token(s)); }
-        }
-    }
+    mask_walk(&mut out);
     out
 }
 
