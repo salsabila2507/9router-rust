@@ -246,6 +246,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
         <div class="field"><label>Base URL</label><input id="npBase" placeholder="https://…/v1" size="38"></div>
         <div class="field"><label>Format</label><select id="npFmt"><option value="openai">OpenAI</option><option value="claude">Claude</option><option value="gemini">Gemini</option></select></div>
         <div class="field"><label>API key (opsional)</label><input id="npKey" placeholder="kosong = koneksi terpisah"></div>
+        <div class="field"><label>Model (opsional, pisah koma)</label><input id="npModels" placeholder="model-a, model-b"></div>
         <button onclick="addNode()">Simpan</button>
       </div>
       <div id="nodesWrap" class="empty">Belum ada custom provider.</div>
@@ -373,9 +374,22 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <p class="hint">Satu nama, banyak model berurutan — gagal di satu, lanjut ke berikutnya. Pisahkan dengan koma.</p>
       <div class="formrow">
         <div class="field"><label>Nama combo</label><input id="cbName" placeholder="mis. utama"></div>
-        <div class="field" style="flex:1"><label>Model (provider/model)</label><input id="cbModels" placeholder="jerouter/auto, mistral-oauth/mistral-small-latest" style="width:100%"></div>
+        <div class="field" style="flex:1;min-width:300px"><label>Model — pilih dari katalog</label>
+          <div class="formrow" style="margin:0">
+            <select id="cbModelPicker" style="flex:1;min-width:230px"></select>
+            <button class="secondary small" onclick="addCbModel()">+ Tambah</button>
+          </div>
+          <div id="cbChips" class="hint" style="margin-top:6px">Belum ada model dipilih.</div>
+          <div class="formrow" style="margin:3px 0 0">
+            <input id="cbModelManual" placeholder="atau ketik model id bebas (passthrough)…" size="34">
+            <button class="secondary small" onclick="addCbModelManual()">+ Tambah manual</button>
+          </div>
+        </div>
         <div class="field"><label>Strategi urutan</label><select id="cbStrategy" onchange="cbStrategyChanged()"><option value="">Berurutan (fallback)</option><option value="round-robin">Round-robin (bergantian)</option><option value="smart">Smart (System One)</option></select></div>
-        <div class="field" id="cbSmartWrap" style="display:none;flex:1"><label>Judge model (router)</label><input id="cbJudge" placeholder="oc/jev-1.13-free" style="width:100%"></div>
+        <div class="field" id="cbSmartWrap" style="display:none;flex:1"><label>Judge model (router)</label>
+          <select id="cbJudge" onchange="cbJudgeChanged()" style="width:100%"></select>
+          <input id="cbJudgeManual" placeholder="ketik model id manual…" style="width:100%;display:none">
+        </div>
         <div class="field" id="cbSmartWrap2" style="display:none"><label>Threshold %</label><input id="cbThreshold" type="number" value="80" size="6"></div>
         <div class="field" id="cbSmartWrap3" style="display:none"><label>Kebijakan</label><select id="cbPolicy"><option value="smart">Smart switch</option><option value="strict">Strict (kunci sesi)</option><option value="per-turn">Per-turn</option></select></div>
         <div class="field"><label>Context window</label><select id="cbCtxMode" onchange="cbCtxChanged()"><option value="">Min (default)</option><option value="max">Max</option><option value="custom">Custom</option></select></div>
@@ -407,7 +421,10 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <div class="formrow">
         <div class="field"><label>Target</label><select id="injType" onchange="injTypeChanged()">
           <option value="global">Global</option><option value="user">Per API key</option><option value="model">Per model</option><option value="combo">Per combo</option></select></div>
-        <div class="field" id="injTargetWrap" style="display:none"><label>Nilai target</label><input id="injTarget" style="min-width:260px" placeholder="id/nama key, nama model, atau nama combo"></div>
+        <div class="field" id="injTargetWrap" style="display:none;flex:1"><label>Nilai target</label>
+          <select id="injTargetSelect" onchange="injTargetChanged()" style="min-width:260px"></select>
+          <input id="injTarget" placeholder="ketik manual…" style="display:none">
+        </div>
         <div class="field"><label>Mode</label><select id="injMode" onchange="injModeChanged()">
           <option value="system">System prompt</option><option value="chat">Chat script</option></select></div>
         <div class="field" id="injPosWrap"><label>Posisi</label><select id="injPos"><option value="prepend">Depan</option><option value="append">Belakang</option></select></div>
@@ -569,7 +586,7 @@ async function loadAll(){
   ]);
   S.providers = p.providers || []; S.connections = c.connections || []; S.nodes = n.nodes || [];
   S.combos = cb.combos || []; S.keys = k.apiKeys || []; S.injections = inj.injections || []; S.usage = u; S.models = ms.models || [];
-  S.pools = pl.pools || []; S.spam = sp; fillProviderSelect(); fillPlaygroundSelect(); fillPoolSelect(); loadTemplates(); renderOverview(); renderPools(); renderProviders(); renderConns(); renderNodes(); renderCombos(); renderKeys(); renderInjections(); renderUsage(); renderModels();
+  S.pools = pl.pools || []; S.spam = sp; fillProviderSelect(); fillPlaygroundSelect(); fillPoolSelect(); fillModelPicker(); fillInjectionTargets(); fillJudgeSelect(); loadTemplates(); renderOverview(); renderPools(); renderProviders(); renderConns(); renderNodes(); renderCombos(); renderKeys(); renderInjections(); renderUsage(); renderModels();
 }
 
 function statCard(n, l, i){ return `<div class="stat" style="background:${STATCOL[(i||0)%STATCOL.length]}"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`; }
@@ -642,7 +659,7 @@ function nodeModels(id){
 }
 function renderProviders(){
   const q = ($('pq').value || '').toLowerCase();
-  const connected = new Set([...S.connections.map(c => c.provider), ...S.nodes.map(n => n.id), ...(S.providers.some(p => p.id === 'opencode') ? ['opencode'] : [])]);
+  const connected = new Set([...S.connections.map(c => c.provider), ...S.nodes.map(n => n.id), ...['opencode', 'devin-cli', 'mimo-free'].filter(fp => S.providers.some(p => p.id === fp))]);
   const onlyConn = $('provConnectedOnly')?.checked;
   // registry + custom nodes digabung; yang terhubung selalu paling atas
   let items = S.providers.map(p => ({p, isNode:false, conn: connected.has(p.id)}));
@@ -787,6 +804,8 @@ async function testNode(id){
 }
 async function addNode(){
   const body = {id: $('npId').value.trim(), name: $('npName').value, type:'custom', data:{baseUrl: $('npBase').value.trim(), format: $('npFmt').value, apiKey: $('npKey').value}};
+  const npModels = $('npModels').value.split(',').map(s=>s.trim()).filter(Boolean);
+  if(npModels.length) body.data.models = npModels;
   if(!body.id || !body.data.baseUrl){ toast('ID dan Base URL wajib diisi', false); return; }
   const r = await api('/api/nodes', {method:'POST', body: JSON.stringify(body)});
   if(r.node){ toast('Custom provider tersimpan'); await loadAll(); }
@@ -1019,6 +1038,17 @@ async function runPlayground(){
 
 /* ---------- combos ---------- */
 function cbCtxChanged(){ $('cbCtxWrap').style.display = $('cbCtxMode').value === 'custom' ? 'flex' : 'none'; }
+function cbJudgeChanged(){ $('cbJudgeManual').style.display = $('cbJudge').value === '__manual__' ? 'block' : 'none'; }
+function fillJudgeSelect(){
+  const sel = $('cbJudge'); if(!sel) return; const cur = sel.value;
+  const sysOwners = ['opencode', 'opencode-zen', 'openrouter', 'cloudflare-ai'];
+  const extra = S.models.filter(m => sysOwners.includes(m.owned_by) || m.id.includes('jev'));
+  sel.innerHTML = '<option value="oc/jev-1.13-free">oc/jev-1.13-free (default System One)</option>' +
+    extra.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('') +
+    '<option value="__manual__">Lainnya (ketik manual)…</option>';
+  if(cur && [...sel.options].some(o => o.value === cur)) sel.value = cur;
+  cbJudgeChanged();
+}
 function cbStrategyChanged(){
   const smart = $('cbStrategy').value === 'smart';
   for(const id of ['cbSmartWrap','cbSmartWrap2','cbSmartWrap3']) $(id).style.display = smart ? 'flex' : 'none';
@@ -1031,9 +1061,39 @@ function renderCombos(){
     S.combos.map(c => `<tr><td><b>${esc(c.name)}</b>${(() => { const s = S.settings?.comboStrategies?.[c.name]?.fallbackStrategy || c.strategy; return s ? ' <span class="badge">' + esc(s) + '</span>' : ''; })()}</td><td>${(Array.isArray(c.models)?c.models:[]).map(m=>`<span class="chip">${esc(typeof m==='string'?m:(m.model||m.id||''))}</span>`).join(' → ')}</td><td><span class="badge">${esc(c.contextWindowMode || 'min')}${c.contextWindow ? ' · '+c.contextWindow : ''}</span></td><td style="white-space:nowrap"><button class="small mint" onclick="gotoPlayground('${esc(c.name)}')">▶ Test</button> <button class="danger small" onclick="delItem('/api/combos/${esc(c.id)}','combo')">Hapus</button></td></tr>`).join('')
   }</tbody></table>`;
 }
+let cbSelected = [];
+function fillModelPicker(){
+  const sel = $('cbModelPicker'); if(!sel) return; const cur = sel.value;
+  const groups = {};
+  for(const m of S.models){ const g = m.owned_by || 'lainnya'; (groups[g] ??= []).push(m.id); }
+  sel.innerHTML = '<option value="">— pilih model dari katalog —</option>' + Object.entries(groups).map(([g, ms]) =>
+    `<optgroup label="${esc(g)}">${ms.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('')}</optgroup>`).join('');
+  if(cur) sel.value = cur;
+}
+function renderCbChips(){
+  const w = $('cbChips'); if(!w) return;
+  w.innerHTML = cbSelected.length
+    ? cbSelected.map((m,i) => `<span class="chip">${esc(m)} <a href="#" onclick="removeCbModel(${i});return false" style="color:var(--red);font-weight:900;text-decoration:none">✕</a></span>`).join(' → ')
+    : 'Belum ada model dipilih.';
+}
+function addCbModel(){
+  const v = $('cbModelPicker').value;
+  if(!v){ toast('Pilih model dari dropdown dulu', false); return; }
+  if(cbSelected.includes(v)){ toast('Model itu sudah ditambahkan'); return; }
+  cbSelected.push(v); renderCbChips();
+}
+function addCbModelManual(){
+  const v = $('cbModelManual').value.trim();
+  if(!v){ toast('Ketik model id dulu', false); return; }
+  if(!cbSelected.includes(v)) cbSelected.push(v);
+  $('cbModelManual').value=''; renderCbChips();
+}
+function removeCbModel(i){ cbSelected.splice(i, 1); renderCbChips(); }
 async function addCombo(){
-  const models = $('cbModels').value.split(',').map(s=>s.trim()).filter(Boolean);
-  if(!$('cbName').value.trim() || !models.length){ toast('Nama combo dan minimal satu model wajib', false); return; }
+  const manual = $('cbModelManual').value.trim();
+  if(manual && !cbSelected.includes(manual)) cbSelected.push(manual);
+  const models = [...cbSelected];
+  if(!$('cbName').value.trim() || !models.length){ toast('Beri nama combo dan pilih minimal satu model dari katalog', false); return; }
   const body = {name: $('cbName').value.trim(), models};
   const strat = $('cbStrategy').value; if(strat) body.strategy = strat;
   const mode = $('cbCtxMode').value;
@@ -1046,7 +1106,9 @@ async function addCombo(){
       const cs = {...(cur.comboStrategies || {})};
       const entry = {...(cs[body.name] || {}), fallbackStrategy: strat};
       if(strat === 'smart'){
-        const judge = $('cbJudge').value.trim(); if(judge) entry.routerModel = judge;
+        const judgeSel = $('cbJudge').value;
+        const judge = judgeSel === '__manual__' ? $('cbJudgeManual').value.trim() : judgeSel.trim();
+        if(judge) entry.routerModel = judge;
         const thr = parseInt($('cbThreshold').value, 10); if(thr > 0) entry.confidenceThreshold = thr / 100;
         const pol = $('cbPolicy').value;
         entry.smartPolicy = pol;
@@ -1057,7 +1119,7 @@ async function addCombo(){
       await api('/api/settings', {method:'PUT', body: JSON.stringify({settings: cur})});
       S.settings = cur;
     }
-    toast('Combo tersimpan'); await loadAll();
+    toast('Combo tersimpan'); cbSelected = []; renderCbChips(); await loadAll();
   }
   else toast(r.error || 'Gagal menyimpan', false);
 }
@@ -1101,7 +1163,31 @@ async function addKey(){
 }
 
 /* ---------- injection ---------- */
-function injTypeChanged(){ $('injTargetWrap').style.display = $('injType').value === 'global' ? 'none' : 'flex'; }
+function injTypeChanged(){
+  $('injTargetWrap').style.display = $('injType').value === 'global' ? 'none' : 'flex';
+  fillInjectionTargets();
+}
+function injTargetChanged(){
+  $('injTarget').style.display = $('injTargetSelect').value === '__manual__' ? 'block' : 'none';
+}
+function fillInjectionTargets(){
+  const sel = $('injTargetSelect'); if(!sel) return;
+  const cur = sel.value;
+  const type = $('injType').value;
+  let opts = '';
+  if(type === 'user'){
+    opts = S.keys.map(k => `<option value="${esc(k.id)}">${esc(k.name || k.id)} (${esc(mask(k.key))})</option>`).join('');
+  } else if(type === 'model'){
+    const groups = {};
+    for(const m of S.models){ const g = m.owned_by || 'lainnya'; (groups[g] ??= []).push(m.id); }
+    opts = Object.entries(groups).map(([g, ms]) => `<optgroup label="${esc(g)}">${ms.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('')}</optgroup>`).join('');
+  } else if(type === 'combo'){
+    opts = S.combos.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
+  }
+  sel.innerHTML = opts + '<option value="__manual__">Lainnya (ketik manual)…</option>';
+  if(cur && [...sel.options].some(o => o.value === cur)) sel.value = cur;
+  injTargetChanged();
+}
 function injModeChanged(){
   const chat = $('injMode').value === 'chat';
   $('injChatWrap').classList.toggle('hidden', !chat);
@@ -1151,7 +1237,9 @@ async function addInj(){
     try { turns = JSON.parse($('injTurns').value || '[]'); }
     catch(e){ toast('JSON chat script tidak valid', false); return; }
   }
-  const body = {targetType: $('injType').value, target: $('injTarget').value, mode: $('injMode').value, position: $('injPos').value, content: $('injContent').value, turns, enabled: 1};
+  const selVal = $('injTargetSelect').value;
+  const targetVal = (!selVal || selVal === '__manual__') ? $('injTarget').value.trim() : selVal;
+  const body = {targetType: $('injType').value, target: targetVal, mode: $('injMode').value, position: $('injPos').value, content: $('injContent').value, turns, enabled: 1};
   const r = await api('/api/injections', {method:'POST', body: JSON.stringify(body)});
   if(!r.error){ toast('Injection tersimpan'); await loadAll(); }
   else toast(r.error || 'Gagal menyimpan', false);

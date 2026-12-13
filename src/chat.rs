@@ -533,6 +533,19 @@ fn build_request(state: &AppState, client: &reqwest::Client, up: &Upstream, prov
             rb = client.post(&url);
             if !key.is_empty() { rb = rb.header("x-goog-api-key", &key); }
         }
+        "mimo-free" => {
+            url = crate::mimo::CHAT_URL.to_string();
+            body = req.clone();
+            body["model"] = json!(upstream_model);
+            body["stream"] = json!(stream);
+            crate::mimo::inject_system_marker(&mut body);
+            let plain = crate::mistral::decrypt_data(&conn["data"]);
+            let jwt = plain["accessToken"].as_str().unwrap_or("").to_string();
+            rb = client.post(&url);
+            for (k, v) in crate::mimo::headers_for(&jwt) {
+                rb = rb.header(k, v);
+            }
+        }
         _ => {
             url = registry::chat_url(&up.url.clone(), "openai", upstream_model);
             body = req.clone();
@@ -861,6 +874,8 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
         let is_codex = target.provider == crate::codex::PROVIDER_ID;
         let is_claude = target.provider == crate::anthropic::PROVIDER_ID;
+        let is_mimo = target.provider == crate::mimo::PROVIDER_ID;
+        let is_devin = target.provider == crate::devin::PROVIDER_ID;
         let is_opencode = target.provider == crate::opencode::PROVIDER_ID;
         let is_glm = target.provider == crate::glm::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
@@ -875,6 +890,9 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 conns = vec![synth];
             }
         }
+        if conns.is_empty() && (is_mimo || is_devin) {
+            conns = vec![json!({"id":"noauth","provider":target.provider,"data":{"accessToken":"public"}})];
+        }
         if conns.is_empty() && is_opencode {
             // Lane gratis upstream: virtual connection tanpa kredensial (Bearer public)
             conns = vec![json!({"id":"noauth","provider":target.provider,"data":{"accessToken":"public"}})];
@@ -885,6 +903,10 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             continue;
         }
         conns = order_connections(&state, &target.provider, &target.upstream_model, conns);
+
+        if is_devin {
+            return crate::devin::execute(state.clone(), caller, req.clone(), &target.upstream_model, &requested, endpoint, stream).await;
+        }
 
         for conn0 in &conns {
             let mut conn = conn0.clone();
@@ -919,6 +941,12 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 }
             }
 
+            if is_mimo {
+                match crate::mimo::ensure_jwt(&state.client).await {
+                    Ok(jwt) => { conn["data"]["accessToken"] = json!(jwt); }
+                    Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
+                }
+            }
             let mut attempt = 0;
             let mut codex_retries = 0;
             let mut oc_retries = 0;
@@ -936,8 +964,14 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 if !status.is_success() {
                     health_fail(&state, conn["id"].as_str().unwrap_or(""));
                     // Mistral/Codex: 401 -> paksa refresh sekali lalu retry koneksi yang sama
-                    if (is_mistral || is_codex || is_claude || is_glm) && status.as_u16() == 401 && attempt == 1 {
-                        let refreshed = if is_glm {
+                    if (((is_mistral || is_codex || is_claude || is_glm) && status.as_u16() == 401) || (is_mimo && (status.as_u16() == 401 || status.as_u16() == 403))) && attempt == 1 {
+                        let refreshed = if is_mimo {
+                            crate::mimo::reset_jwt_cache();
+                            match crate::mimo::ensure_jwt(&state.client).await {
+                                Ok(jwt) => { let mut c = conn.clone(); c["data"]["accessToken"] = json!(jwt); Ok(c) }
+                                Err(e) => Err(e),
+                            }
+                        } else if is_glm {
                             crate::glm::ensure_fresh_glm(&state.db, &state.client, &conn, true).await
                         } else if is_claude {
                             crate::anthropic::ensure_fresh(&state.db, &state.client, &conn, true).await
@@ -1418,9 +1452,11 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
     let mut providers_with_conn: Vec<String> = vec![];
     for c in &conns { if c["isActive"].as_i64().unwrap_or(1) == 1 { providers_with_conn.push(c["provider"].as_str().unwrap_or("").to_string()); } }
     providers_with_conn.sort(); providers_with_conn.dedup();
-    // Lane gratis opencode: selalu terhubung secara virtual (Bearer public)
-    if registry::find_provider("opencode").is_some() && !providers_with_conn.iter().any(|x| x == "opencode") {
-        providers_with_conn.push("opencode".to_string());
+    // Lane gratis: selalu terhubung secara virtual (tanpa key)
+    for free_pid in ["opencode", "devin-cli", "mimo-free"] {
+        if registry::find_provider(free_pid).is_some() && !providers_with_conn.iter().any(|x| x == free_pid) {
+            providers_with_conn.push(free_pid.to_string());
+        }
     }
     for pid in &providers_with_conn {
         if let Some(node) = state.db.get_node(pid) {
@@ -1463,7 +1499,7 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
             }
             // mistral-oauth: model live dari katalog akun tidak selalu memuat semua seed
             // (mis. GLM vibe-free), jadi seed selalu ditampilkan; live fetch dilewati.
-            if p["passthrough"].as_bool().unwrap_or(false) && pid != crate::mistral::PROVIDER_ID {
+            if p["passthrough"].as_bool().unwrap_or(false) && pid != crate::mistral::PROVIDER_ID && pid != "mimo-free" && pid != "devin-cli" {
                 let base = p["baseUrl"].as_str().unwrap_or("").to_string();
                 let fmt = registry::detect_format(&base, pid);
                 let key = state.db.active_connections(pid).first().map(|c| conn_key(c)).unwrap_or_default();

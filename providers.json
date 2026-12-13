@@ -3587,7 +3587,7 @@
  {
   "id": "mimo-free",
   "alias": "mmf",
-  "authType": "apikey",
+  "authType": "none",
   "category": "free",
   "baseUrl": "https://api.xiaomimimo.com/api/free-ai/openai/chat",
   "passthrough": true,

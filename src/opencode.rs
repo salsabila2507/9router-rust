@@ -384,6 +384,11 @@ pub fn assemble_openai_sse(text: &str, requested_model: &str) -> Result<Value, S
         if let Some(u) = ev["usage"].as_object() {
             if !u.is_empty() { usage = Some(ev["usage"].clone()); }
         }
+        if let Some(err_msg) = ev["error"]["message"].as_str() {
+            if content.is_empty() && calls.is_empty() {
+                return Err(err_msg.to_string());
+            }
+        }
         let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) else { continue };
         let delta = &choice["delta"];
         if let Some(c) = delta["content"].as_str() { content.push_str(c); }

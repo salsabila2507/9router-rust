@@ -480,6 +480,25 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
         };
     }
+    if provider == crate::mimo::PROVIDER_ID {
+        // MiMo free: bootstrap JWT adalah sinyal konektivitasnya
+        return match crate::mimo::ensure_jwt(&s.client).await {
+            Ok(jwt) => (StatusCode::OK, Json(json!({"ok": true, "status": 200, "body": format!("bootstrap jwt ok (len {})", jwt.len())}))).into_response(),
+            Err(e) => (StatusCode::OK, Json(json!({"ok": false, "error": e}))).into_response(),
+        };
+    }
+    if provider == crate::devin::PROVIDER_ID {
+        // Devin: binary `devin` terpasang + bisa jalan --version
+        let bin = crate::devin::resolve_bin();
+        return match tokio::process::Command::new(&bin).arg("--version").output().await {
+            Ok(out) => {
+                let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let v = if v.is_empty() { String::from_utf8_lossy(&out.stderr).trim().to_string() } else { v };
+                (StatusCode::OK, Json(json!({"ok": out.status.success(), "status": out.status.code(), "body": v}))).into_response()
+            }
+            Err(e) => (StatusCode::OK, Json(json!({"ok": false, "error": format!("binary devin tidak ditemukan ({bin}): {e}. Install: curl -fsSL https://cli.devin.ai/install.sh | bash lalu `devin auth login`")}))).into_response(),
+        };
+    }
     if provider == crate::opencode::PROVIDER_ID {
         // Free lane: katalog inference models dengan Bearer public
         return match s.client.get("https://opencode.ai/inference/v1/models").bearer_auth("public").send().await {
