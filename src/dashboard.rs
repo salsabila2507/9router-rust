@@ -1008,9 +1008,34 @@ pub async fn glm_poll(State(s): State<AppState>, headers: HeaderMap, Json(body):
             s.pkce_sessions.lock().unwrap().remove(&device_code);
             (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response()
         }
-        crate::glm::PollOutcome::Ready { plan_key, business_token, jwt_token, zai_refresh, user } => {
+        crate::glm::PollOutcome::Partial { zai_token, jwt_token, business_token, zai_refresh, user, error } => {
             s.pkce_sessions.lock().unwrap().remove(&device_code);
-            let (data_plain, email) = crate::glm::map_tokens(&plan_key, &jwt_token, &business_token, &zai_refresh, &user);
+            // Mint gagal: simpan koneksi parsial berisi token mentah agar bisa
+            // diselesaikan (remint) tanpa authorize ulang.
+            let (mut data_plain, email) = crate::glm::map_tokens(&zai_token, &jwt_token, &business_token, &zai_refresh, &user);
+            data_plain["providerSpecificData"]["zaiAccessToken"] = json!(zai_token);
+            data_plain["requiresMint"] = json!(true);
+            let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string())
+                .unwrap_or_else(|| if !email.is_empty() { email.clone() } else { "ZAI GLM".to_string() });
+            let id = new_id();
+            let conn = json!({
+                "provider": crate::glm::PROVIDER_ID,
+                "authType": "oauth",
+                "name": name,
+                "email": if email.is_empty() { Value::Null } else { json!(email) },
+                "priority": 0,
+                "isActive": 1,
+                "data": crate::mistral::encrypt_data(&data_plain),
+            });
+            match s.db.upsert_connection(&id, &conn) {
+                Ok(_) => (StatusCode::OK, Json(json!({"status":"partial","error":error,"connection": masked_conn(&s, &id)}))).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status":"fatal","error": e.to_string()}))).into_response(),
+            }
+        }
+        crate::glm::PollOutcome::Ready { plan_key, business_token, jwt_token, zai_refresh, zai_token, user } => {
+            s.pkce_sessions.lock().unwrap().remove(&device_code);
+            let (mut data_plain, email) = crate::glm::map_tokens(&plan_key, &jwt_token, &business_token, &zai_refresh, &user);
+            data_plain["providerSpecificData"]["zaiAccessToken"] = json!(zai_token);
             let user_id = data_plain["providerSpecificData"]["userId"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string())
                 .or_else(|| user["name"].as_str().map(|x| x.to_string()))
@@ -1039,5 +1064,42 @@ pub async fn glm_poll(State(s): State<AppState>, headers: HeaderMap, Json(body):
                 Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status":"fatal","error": e.to_string()}))).into_response(),
             }
         }
+    }
+}
+
+
+/// POST /api/connections/{id}/glm/remint — selesaikan mint coding-plan key dari token mentah tersimpan.
+pub async fn glm_remint(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let conn = match s.db.get_connection(&id) {
+        Some(c) => c,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error":"koneksi tidak ditemukan"}))).into_response(),
+    };
+    if conn["provider"] != crate::glm::PROVIDER_ID {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"bukan koneksi glm"}))).into_response();
+    }
+    let plain = crate::mistral::decrypt_data(&conn["data"]);
+    let zai_token = plain["providerSpecificData"]["zaiAccessToken"].as_str().unwrap_or("").to_string();
+    let business = plain["providerSpecificData"]["zaiBusinessToken"].as_str().unwrap_or("").to_string();
+    let minted = if !business.is_empty() {
+        crate::glm::mint_with_business(&s.client, &business).await
+    } else if !zai_token.is_empty() {
+        crate::glm::resolve_coding_plan_key(&s.client, &zai_token).await.map(|(k, _b)| k)
+    } else {
+        Err("token ZAI mentah tidak ditemukan — connect ulang".to_string())
+    };
+    match minted {
+        Ok(plan_key) => {
+            let mut stored = conn.clone();
+            let mut data = plain.clone();
+            data["accessToken"] = json!(plan_key);
+            if let Some(o) = data.as_object_mut() { o.remove("requiresMint"); }
+            stored["data"] = crate::mistral::encrypt_data(&data);
+            match s.db.upsert_connection(&id, &stored) {
+                Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            }
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response(),
     }
 }

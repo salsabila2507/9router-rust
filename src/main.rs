@@ -141,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/oauth/anthropic/callback", get(dashboard::anthropic_callback))
         .route("/api/oauth/glm/device-code", get(dashboard::glm_device_code))
         .route("/api/oauth/glm/poll", post(dashboard::glm_poll))
+        .route("/api/connections/{id}/glm/remint", post(dashboard::glm_remint))
         .route("/api/oauth/mistral/device-code", get(dashboard::mistral_device_code))
         .route("/api/oauth/mistral/poll", post(dashboard::mistral_poll))
         .route("/api/connections/{id}/mistral/refresh", post(dashboard::mistral_refresh_conn))

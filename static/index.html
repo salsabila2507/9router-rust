@@ -722,7 +722,8 @@ function renderConns(){
     S.connections.map(c => {
       const cred = c.data?.apiKey || c.data?.accessToken || c.data?.idToken || '';
       const isMistral = c.provider === 'mistral-oauth' || c.provider === 'codex' || c.provider === 'claude';
-      return `<tr><td><b>${esc(c.provider)}</b></td><td>${esc(c.name||c.email||'-')}</td><td>${badgeAuth(c.authType)}</td><td><code>${esc(mask(cred))}</code></td><td><span class="badge ${c.isActive==1?'on':'off'}">${c.isActive==1?'aktif':'nonaktif'}</span>${c.data?.requiresRelogin?' <span class="badge off">perlu re-login</span>':''}</td><td style="white-space:nowrap"><button class="small blue" onclick="testConn('${esc(c.provider)}','${esc(c.id)}')">Tes</button> ${isMistral ? `<button class="small pink" onclick="refreshConn('${esc(c.provider)}','${esc(c.id)}')">Refresh token</button>` : ''} <button class="danger small" onclick="delItem('/api/connections/${esc(c.id)}','koneksi')">Hapus</button></td></tr>`;
+      const needsMint = c.provider === 'glm' && c.data?.requiresMint;
+      return `<tr><td><b>${esc(c.provider)}</b></td><td>${esc(c.name||c.email||'-')}</td><td>${badgeAuth(c.authType)}</td><td><code>${esc(mask(cred))}</code></td><td><span class="badge ${c.isActive==1?'on':'off'}">${c.isActive==1?'aktif':'nonaktif'}</span>${c.data?.requiresRelogin?' <span class="badge off">perlu re-login</span>':''}${c.data?.requiresMint?' <span class="badge off">key belum selesai</span>':''}</td><td style="white-space:nowrap"><button class="small blue" onclick="testConn('${esc(c.provider)}','${esc(c.id)}')">Tes</button> ${isMistral ? `<button class="small pink" onclick="refreshConn('${esc(c.provider)}','${esc(c.id)}')">Refresh token</button>` : ''} ${needsMint ? `<button class="small pink" onclick="remintGlm('${esc(c.id)}')">Selesaikan key</button>` : ''} <button class="danger small" onclick="delItem('/api/connections/${esc(c.id)}','koneksi')">Hapus</button></td></tr>`;
     }).join('')
   }</tbody></table>`;
 }
@@ -744,6 +745,12 @@ async function testConn(provider, connectionId){
   const r = await api('/api/test-connection', {method:'POST', body: JSON.stringify(body)});
   if(r.ok) toast('Tes ' + provider + ': OK (HTTP ' + r.status + ')');
   else toast('Tes ' + provider + ' gagal: ' + (r.error || ('HTTP ' + r.status)), false);
+}
+async function remintGlm(id){
+  toast('Menyelesaikan coding-plan key ZAI…');
+  const r = await api('/api/connections/' + id + '/glm/remint', {method:'POST', body: JSON.stringify({})});
+  if(r.status === 'ok'){ toast('Coding-plan key ZAI berhasil dibuat'); await loadAll(); }
+  else toast('Gagal: ' + (r.error || 'error'), false);
 }
 async function refreshConn(provider, id){
   toast('Merefresh token ' + provider + '…');
@@ -1330,9 +1337,11 @@ async function glmConnect(){
   const intervalMs = Math.max(2, dc.interval || 3) * 1000;
   glmTimer = setInterval(async () => {
     const r = await api('/api/oauth/glm/poll', {method:'POST', body: JSON.stringify({deviceCode: dc.device_code, name: $('glmName').value})});
-    if(r.status === 'ok'){
+    if(r.status === 'ok' || r.status === 'partial'){
       clearInterval(glmTimer);
-      $('glmState').innerHTML = '<b style="color:var(--ok)">Terhubung sebagai ZAI GLM.</b> Coba model glm/glm-5.3-flash di tab Test Model.';
+      $('glmState').innerHTML = r.status === 'ok'
+        ? '<b style="color:var(--ok)">Terhubung sebagai ZAI GLM.</b> Coba model glm/glm-5.3-flash di tab Test Model.'
+        : '<b style="color:var(--warn)">Tersimpan sebagian:</b> ' + esc(r.error || '') + ' — klik "Selesaikan key" di daftar koneksi untuk mencoba lagi tanpa login ulang.';
       $('glmLog').textContent = JSON.stringify(r.connection, null, 1);
       toast('ZAI GLM terhubung'); await loadAll();
     } else if(r.status === 'pending'){

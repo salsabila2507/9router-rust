@@ -103,34 +103,75 @@ async fn exchange_business_token(client: &reqwest::Client, zai_token: &str) -> R
     Ok(token)
 }
 
-/// business JWT -> coding-plan key "apiKey.secretKey"
-async fn resolve_coding_plan_key(client: &reqwest::Client, zai_token: &str) -> Result<(String, String), String> {
+/// Satu percobaan copy secret: sukses hanya bila secretKey terisi.
+async fn try_copy(client: &reqwest::Client, url: &str, business: &str, method_post: bool, body: Option<Value>) -> Option<String> {
+    let mut rb = client.request(if method_post { reqwest::Method::POST } else { reqwest::Method::GET }, url)
+        .bearer_auth(business)
+        .header("Content-Type", "application/json");
+    if let Some(b) = body { rb = rb.json(&b); }
+    let resp = rb.send().await.ok()?;
+    if !resp.status().is_success() { return None; }
+    let v: Value = resp.json().await.ok()?;
+    if !is_success_code(&v["code"]) || v["success"].as_bool() == Some(false) { return None; }
+    let data = if v.get("data").is_some() && !v["data"].is_null() { &v["data"] } else { &v };
+    let secret = data["secretKey"].as_str().or_else(|| data["secret_key"].as_str()).unwrap_or("").trim().to_string();
+    if secret.is_empty() { None } else { Some(secret) }
+}
+
+/// business JWT -> coding-plan key "apiKey.secretKey".
+/// Langkah copy dicoba dalam beberapa bentuk (GET/POST, host api/chat, field id)
+/// karena endpoint copy di API bisnis berubah-ubah antar versi.
+pub async fn resolve_coding_plan_key(client: &reqwest::Client, zai_token: &str) -> Result<(String, String), String> {
     let business = exchange_business_token(client, zai_token).await?;
-    let customer = fetch_business_json(client, &format!("{API_BASE_URL}/api/biz/customer/getCustomerInfo"), Some(&business), None, "customer info").await?;
+    let minted = mint_with_business(client, &business).await?;
+    Ok((minted, business))
+}
+
+pub async fn mint_with_business(client: &reqwest::Client, business: &str) -> Result<String, String> {
+    let customer = fetch_business_json(client, &format!("{API_BASE_URL}/api/biz/customer/getCustomerInfo"), Some(business), None, "customer info").await?;
     let (org_id, proj_id) = pick_org_and_project(&customer)
         .ok_or_else(|| "Unable to resolve Z.ai organization and project for the coding plan".to_string())?;
     let list_url = format!("{API_BASE_URL}/api/biz/v1/organization/{org_id}/projects/{proj_id}/api_keys");
-    let keys = fetch_business_json(client, &list_url, Some(&business), None, "api keys").await.unwrap_or(json!([]));
+    let keys = fetch_business_json(client, &list_url, Some(business), None, "api keys").await.unwrap_or(json!([]));
     let mut entry: Option<Value> = keys.as_array().and_then(|a| a.iter().find(|i| i["name"] == PLAN_API_KEY_NAME).cloned());
     if entry.is_none() {
-        entry = Some(fetch_business_json(client, &list_url, Some(&business), Some(json!({"name": PLAN_API_KEY_NAME})), "api key create").await?);
+        entry = Some(fetch_business_json(client, &list_url, Some(business), Some(json!({"name": PLAN_API_KEY_NAME})), "api key create").await?);
     }
-    let api_key = entry.as_ref().and_then(|e| e["apiKey"].as_str()).unwrap_or("").trim().to_string();
+    let entry = entry.ok_or_else(|| "Z.ai api_keys response is missing apiKey".to_string())?;
+    let api_key = entry["apiKey"].as_str().unwrap_or("").trim().to_string();
     if api_key.is_empty() {
         return Err("Z.ai api_keys response is missing apiKey".into());
     }
-    let secret = fetch_business_json(client, &format!("{list_url}/copy/{}", urlencode(&api_key)), Some(&business), None, "api key copy").await?;
-    let secret_key = secret["secretKey"].as_str().unwrap_or("").trim().to_string();
-    if secret_key.is_empty() {
-        return Err("Z.ai api key copy response is missing secretKey".into());
+    let inline_secret = entry["secretKey"].as_str().or_else(|| entry["secret_key"].as_str()).unwrap_or("").trim().to_string();
+    if !inline_secret.is_empty() {
+        return Ok(format!("{api_key}.{inline_secret}"));
     }
-    Ok((format!("{api_key}.{secret_key}"), business))
+    let entry_id = ["id", "apiKeyId", "keyId", "key_id"].iter()
+        .find_map(|f| entry[f].as_str().filter(|s| !s.is_empty() && *s != api_key))
+        .unwrap_or("").to_string();
+    let mut attempts: Vec<(String, bool, Option<Value>)> = vec![
+        (format!("{list_url}/copy/{}", urlencode(&api_key)), false, None),
+        (format!("{list_url}/copy/{}", urlencode(&api_key)), true, Some(json!({}))),
+        (format!("{list_url}/copy"), true, Some(json!({"apiKey": api_key}))),
+    ];
+    if !entry_id.is_empty() {
+        attempts.insert(1, (format!("{list_url}/copy/{}", urlencode(&entry_id)), false, None));
+    }
+    attempts.push((format!("https://chat.z.ai/api/biz/v1/organization/{org_id}/projects/{proj_id}/api_keys/copy/{}", urlencode(&api_key)), false, None));
+    let mut last_url = String::new();
+    for (url, is_post, body) in &attempts {
+        if let Some(secret) = try_copy(client, url, business, *is_post, body.clone()).await {
+            return Ok(format!("{api_key}.{secret}"));
+        }
+        last_url = url.clone();
+    }
+    Err(format!("Z.ai api key copy failed on all variants (last: {last_url})"))
 }
 
-#[derive(Debug)]
 pub enum PollOutcome {
     Pending,
-    Ready { plan_key: String, business_token: String, jwt_token: String, zai_refresh: String, user: Value },
+    Ready { plan_key: String, business_token: String, jwt_token: String, zai_refresh: String, zai_token: String, user: Value },
+    Partial { zai_token: String, jwt_token: String, business_token: String, zai_refresh: String, user: Value, error: String },
     Fatal(String),
 }
 
@@ -161,19 +202,26 @@ pub async fn poll_once(client: &reqwest::Client, poll_token: &str, flow_id: &str
             if zai_token.is_empty() {
                 return PollOutcome::Fatal("ZCode poll response missing access token".into());
             }
+            let jwt_token_r = data["token"].as_str().unwrap_or("").to_string();
+            let zai_refresh_r = provider_data["refresh_token"].as_str()
+                .or_else(|| provider_data["refreshToken"].as_str())
+                .or_else(|| data["refresh_token"].as_str())
+                .or_else(|| data["refreshToken"].as_str())
+                .unwrap_or("").to_string();
+            let user_r = data["user"].clone();
             match resolve_coding_plan_key(client, &zai_token).await {
                 Ok((plan_key, business)) => PollOutcome::Ready {
                     plan_key,
                     business_token: business,
-                    jwt_token: data["token"].as_str().unwrap_or("").to_string(),
-                    zai_refresh: provider_data["refresh_token"].as_str()
-                        .or_else(|| provider_data["refreshToken"].as_str())
-                        .or_else(|| data["refresh_token"].as_str())
-                        .or_else(|| data["refreshToken"].as_str())
-                        .unwrap_or("").to_string(),
-                    user: data["user"].clone(),
+                    jwt_token: jwt_token_r,
+                    zai_refresh: zai_refresh_r,
+                    zai_token: zai_token.clone(),
+                    user: user_r,
                 },
-                Err(e) => PollOutcome::Fatal(e),
+                Err(e) => {
+                    let business = exchange_business_token(client, &zai_token).await.unwrap_or_default();
+                    PollOutcome::Partial { zai_token, jwt_token: jwt_token_r, business_token: business, zai_refresh: zai_refresh_r, user: user_r, error: e }
+                },
             }
         }
         other => {
