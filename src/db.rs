@@ -43,6 +43,7 @@ impl Db {
         // migrasi aditif: kolom latensi usage (abaikan bila sudah ada)
         let _ = c.execute("ALTER TABLE usageHistory ADD COLUMN latencyMs INTEGER DEFAULT 0", []);
         let _ = c.execute("ALTER TABLE usageHistory ADD COLUMN ip TEXT", []);
+        let _ = c.execute("ALTER TABLE combos ADD COLUMN strategy TEXT", []);
         Ok(())
     }
 
@@ -173,7 +174,7 @@ impl Db {
     // ---------- combos ----------
     pub fn list_combos(&self) -> Vec<Value> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare("SELECT id,name,kind,models,prompt,contextWindowMode,contextWindow,createdAt,updatedAt FROM combos ORDER BY name").unwrap();
+        let mut st = c.prepare("SELECT id,name,kind,models,prompt,contextWindowMode,contextWindow,createdAt,updatedAt,strategy FROM combos ORDER BY name").unwrap();
         st.query_map([], row_combo).unwrap().filter_map(|r| r.ok()).collect()
     }
     pub fn get_combo(&self, name: &str) -> Option<Value> {
@@ -187,9 +188,9 @@ impl Db {
         let c = self.0.lock().unwrap();
         let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM combos WHERE id=?1)", params![id], |r| r.get(0)).unwrap_or(false);
         let created = if exists { c.query_row("SELECT createdAt FROM combos WHERE id=?1", params![id], |r| r.get::<_,String>(0)).unwrap_or_else(|_| now.clone()) } else { now.clone() };
-        c.execute("INSERT INTO combos(id,name,kind,models,prompt,contextWindowMode,contextWindow,createdAt,updatedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,models=excluded.models,prompt=excluded.prompt,contextWindowMode=excluded.contextWindowMode,contextWindow=excluded.contextWindow,updatedAt=excluded.updatedAt",
+        c.execute("INSERT INTO combos(id,name,kind,models,prompt,contextWindowMode,contextWindow,createdAt,updatedAt,strategy) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,models=excluded.models,prompt=excluded.prompt,contextWindowMode=excluded.contextWindowMode,contextWindow=excluded.contextWindow,updatedAt=excluded.updatedAt,strategy=excluded.strategy",
             params![id, name, v["kind"].as_str(), serde_json::to_string(&models).unwrap(), v["prompt"].as_str(),
-                v["contextWindowMode"].as_str(), v["contextWindow"].as_i64(), created, now])?;
+                v["contextWindowMode"].as_str(), v["contextWindow"].as_i64(), created, now, v["strategy"].as_str()])?;
         drop(c);
         Ok(self.get_combo(&name).unwrap_or(json!({})))
     }
@@ -436,5 +437,6 @@ fn row_combo(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "models": serde_json::from_str::<Value>(&r.get::<_,String>(3)?).unwrap_or(json!([])),
         "prompt": r.get::<_,Option<String>>(4)?, "contextWindowMode": r.get::<_,Option<String>>(5)?,
         "contextWindow": r.get::<_,Option<i64>>(6)?, "createdAt": r.get::<_,String>(7)?, "updatedAt": r.get::<_,String>(8)?,
+        "strategy": r.get::<_,Option<String>>(9).unwrap_or(None),
     }))
 }

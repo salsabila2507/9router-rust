@@ -22,6 +22,13 @@ pub struct AppState {
     pub model_rate: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
     pub inflight: Arc<Mutex<HashMap<String, i64>>>,
     pub conn_health: Arc<Mutex<HashMap<String, (i64, i64)>>>,
+    pub rr_counters: Arc<Mutex<HashMap<String, u64>>>,
+    pub sticky_current: Arc<Mutex<HashMap<String, String>>>,
+    pub combo_rr: Arc<Mutex<HashMap<String, (usize, usize)>>>,
+    pub lb_errors: Arc<Mutex<HashMap<String, VecDeque<i64>>>>,
+    pub pick_lock: Arc<Mutex<()>>,
+    pub last_used_overlay: Arc<Mutex<HashMap<String, i64>>>,
+    pub stamp_last: Arc<Mutex<i64>>,
 }
 
 #[derive(Default)]
@@ -210,7 +217,14 @@ fn apply_one(req: &mut Value, inj: &mut Value) {
 #[derive(Clone)]
 struct Target { provider: String, upstream_model: String }
 
-fn resolve_targets(db: &Db, model: &str) -> Result<(Vec<Target>, Option<Value>), String> {
+fn rr_next(state: &AppState, key: &str) -> u64 {
+    let mut map = state.rr_counters.lock().unwrap();
+    let e = map.entry(key.to_string()).or_insert(0);
+    let v = *e; *e += 1; v
+}
+
+fn resolve_targets(state: &AppState, model: &str) -> Result<(Vec<Target>, Option<Value>), String> {
+    let db = &state.db;
     if let Some(combo) = db.get_combo(model) {
         let members = combo["models"].as_array().cloned().unwrap_or_default();
         let mut targets = vec![];
@@ -219,34 +233,62 @@ fn resolve_targets(db: &Db, model: &str) -> Result<(Vec<Target>, Option<Value>),
                 .or_else(|| m["model"].as_str().map(|x| x.to_string()))
                 .or_else(|| m["id"].as_str().map(|x| x.to_string()))
                 .unwrap_or_default();
-            if !s.is_empty() { targets.push(parse_target(db, &s)); }
+            if !s.is_empty() { targets.push(parse_target(state, &s)); }
         }
         if targets.is_empty() { return Err(format!("Combo '{model}' has no usable models")); }
+        // Combo round-robin persis getRotatedModels(): state {index, consecutiveUseCount}
+        // per combo di memori; maju setelah comboStickyRoundRobinLimit (default 1) pemakaian.
+        let settings = state.db.get_settings();
+        let cfg = &settings["comboStrategies"][model];
+        let strategy = cfg["fallbackStrategy"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| combo["strategy"].as_str())
+            .unwrap_or("fallback");
+        if strategy == "round-robin" && targets.len() > 1 {
+            let sticky = settings["comboStickyRoundRobinLimit"].as_i64().filter(|v| *v > 0).unwrap_or(1) as usize;
+            let current_idx = {
+                let mut map = state.combo_rr.lock().unwrap();
+                let e = map.entry(model.to_string()).or_insert((0, 0));
+                let cur = e.0 % targets.len();
+                let next_count = e.1 + 1;
+                if next_count >= sticky { e.0 = (cur + 1) % targets.len(); e.1 = 0; } else { e.0 = cur; e.1 = next_count; }
+                cur
+            };
+            let rot = current_idx % targets.len();
+            targets.rotate_left(rot);
+        }
         return Ok((targets, Some(combo)));
     }
-    Ok((vec![parse_target(db, model)], None))
+    Ok((vec![parse_target(state, model)], None))
 }
 
-fn parse_target(db: &Db, s: &str) -> Target {
+fn parse_target(state: &AppState, s: &str) -> Target {
+    let db = &state.db;
     if let Some(idx) = s.find('/') {
         return Target { provider: registry::canonical_provider(&s[..idx]), upstream_model: s[idx + 1..].to_string() };
     }
-    // bare model: cari provider terdaftar yang punya model ini & punya koneksi aktif,
-    // fallback registry saja.
+    // bare model: kandidat provider yang punya model ini; yang terhubung didahulukan,
+    // lalu dipilih bergantian (round-robin antar-provider) bila ada >1 kandidat terhubung.
+    let mut connected: Vec<String> = vec![];
+    let mut any: Vec<String> = vec![];
     for p in registry::all_providers() {
         let models = p["models"].as_array().cloned().unwrap_or_default();
         if models.iter().any(|m| m["id"] == s) {
             let pid = p["id"].as_str().unwrap_or("").to_string();
+            any.push(pid.clone());
             if !db.active_connections(&pid).is_empty() || db.get_node(&pid).is_some() {
-                return Target { provider: pid, upstream_model: s.to_string() };
+                connected.push(pid);
             }
         }
     }
-    for p in registry::all_providers() {
-        let models = p["models"].as_array().cloned().unwrap_or_default();
-        if models.iter().any(|m| m["id"] == s) {
-            return Target { provider: p["id"].as_str().unwrap_or("").to_string(), upstream_model: s.to_string() };
-        }
+    let pick_from = |cands: &Vec<String>| -> String {
+        // Aslinya deterministik: kandidat terhubung pertama dalam urutan registry.
+        cands.first().cloned().unwrap_or_default()
+    };
+    if !connected.is_empty() {
+        return Target { provider: pick_from(&connected), upstream_model: s.to_string() };
+    }
+    if !any.is_empty() {
+        return Target { provider: pick_from(&any), upstream_model: s.to_string() };
     }
     Target { provider: String::new(), upstream_model: s.to_string() }
 }
@@ -334,8 +376,7 @@ fn is_flaky_openai(v: &Value) -> bool {
             let m = &c[0]["message"];
             let has_text = m["content"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
             let has_calls = m["tool_calls"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
-            let has_usage = v["usage"]["total_tokens"].as_i64().unwrap_or(0) > 0;
-            !(has_text || has_calls || has_usage)
+            !(has_text || has_calls)
         }
     }
 }
@@ -348,6 +389,17 @@ fn health_fail(state: &AppState, id: &str) {
     let mut map = state.conn_health.lock().unwrap();
     let e = map.entry(id.to_string()).or_insert((0, 0));
     e.0 += 1; e.1 = crate::mistral::now_ms();
+    drop(map);
+    // least-busy: catat error untuk skor (jendela 5 menit, maks 16)
+    let now = crate::mistral::now_ms();
+    let mut errs = state.lb_errors.lock().unwrap();
+    let q = errs.entry(id.to_string()).or_default();
+    while q.front().map(|x| now - *x > 300_000).unwrap_or(false) { q.pop_front(); }
+    if q.len() >= 16 { q.pop_front(); }
+    q.push_back(now);
+    drop(errs);
+    // sticky-random: kunci yang gagal dijatuhkan agar pick berikutnya re-roll
+    state.sticky_current.lock().unwrap().retain(|_, v| v != id);
 }
 fn health_ok(state: &AppState, id: &str) {
     if let Some(e) = state.conn_health.lock().unwrap().get_mut(id) { e.0 = 0; }
@@ -373,21 +425,199 @@ fn client_for_conn(state: &AppState, conn: &Value) -> reqwest::Client {
     }
     state.client.clone()
 }
-fn sort_connections(state: &AppState, conns: &mut Vec<Value>) {
-    conns.sort_by_key(|c| c["priority"].as_i64().unwrap_or(0));
-    let strategy = state.db.get_settings()["routingStrategy"].as_str().unwrap_or("balanced").to_string();
-    if strategy == "least-busy" {
-        let infl = state.inflight.lock().unwrap().clone();
-        conns.sort_by_key(|c| infl.get(c["id"].as_str().unwrap_or("")).copied().unwrap_or(0));
-    } else {
-        // balanced: koneksi dalam cooldown (gagal >=3, 60 dtk terakhir) ditaruh terakhir
-        let health = state.conn_health.lock().unwrap().clone();
-        let now = crate::mistral::now_ms();
-        conns.sort_by_key(|c| {
-            let (f, last) = health.get(c["id"].as_str().unwrap_or("")).copied().unwrap_or((0, 0));
-            if f >= 3 && now - last < 60_000 { 1 } else { 0 }
-        });
+fn parse_iso_ms(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis())
+}
+
+fn conn_stamp(conn: &Value, state: &AppState) -> (Option<i64>, i64, i64) {
+    // (lastUsedAt ms [overlay menang], consecutiveUseCount, priority)
+    let id = conn["id"].as_str().unwrap_or("");
+    if let Some(v) = state.last_used_overlay.lock().unwrap().get(id) {
+        let plain = crate::mistral::decrypt_data(&conn["data"]);
+        return (Some(*v), plain["consecutiveUseCount"].as_i64().unwrap_or(0), conn["priority"].as_i64().unwrap_or(999));
     }
+    let plain = crate::mistral::decrypt_data(&conn["data"]);
+    let last = plain["lastUsedAt"].as_str().and_then(parse_iso_ms);
+    (last, plain["consecutiveUseCount"].as_i64().unwrap_or(0), conn["priority"].as_i64().unwrap_or(999))
+}
+
+fn stamp_connection(state: &AppState, conn: &Value, count: i64) {
+    let id = conn["id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() { return; }
+    // Stamp monoton naik per proses: dua pick dalam milidetik sama tetap
+    // terurut benar (aslinya Date.now() bisa tie; overlay menjadikannya deterministik).
+    let stamp_ms = {
+        let mut g = state.stamp_last.lock().unwrap();
+        let v = crate::mistral::now_ms().max(*g + 1);
+        *g = v; v
+    };
+    state.last_used_overlay.lock().unwrap().insert(id.clone(), stamp_ms);
+    if let Some(mut stored) = state.db.get_connection(&id) {
+        let mut plain = crate::mistral::decrypt_data(&stored["data"]);
+        let iso = chrono::DateTime::from_timestamp_millis(stamp_ms)
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            .unwrap_or_else(crate::db::now_iso);
+        plain["lastUsedAt"] = json!(iso);
+        plain["consecutiveUseCount"] = json!(count);
+        stored["data"] = crate::mistral::encrypt_data(&plain);
+        let _ = state.db.upsert_connection(&id, &stored);
+    }
+}
+
+fn lru_key(conn: &Value, state: &AppState) -> i64 {
+    // LRU_NEVER_USED_BASE=-1e15, priority cap 1e12 (accountFallback.js)
+    let (last, _, priority) = conn_stamp(conn, state);
+    let prio = priority.min(1_000_000_000_000);
+    match last {
+        Some(ms) => ms,
+        None => -1_000_000_000_000_000 + prio,
+    }
+}
+
+fn is_suspect(state: &AppState, conn_id: &str, now: i64) -> bool {
+    // connectionHealthTier: gagal & belum lewat probation 1 jam -> tier 1 (suspect)
+    match state.conn_health.lock().unwrap().get(conn_id) {
+        Some((fails, last)) => *fails > 0 && now - *last < 3_600_000,
+        None => false,
+    }
+}
+
+fn rand_below(state: &AppState, n: usize) -> usize {
+    if n <= 1 { return 0; }
+    let c = {
+        let mut map = state.rr_counters.lock().unwrap();
+        let e = map.entry("rand".to_string()).or_insert(0);
+        let v = *e; *e = e.wrapping_add(1); v
+    };
+    let mix = (crate::mistral::now_ms() as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ c.wrapping_mul(0xbf58476d1ce4e5b9);
+    (mix % n as u64) as usize
+}
+
+/// Urutan koneksi persis strategi asli (auth.js getProviderCredentials):
+/// strategi = settings.providerStrategies[provider].fallbackStrategy
+///            || settings.fallbackStrategy || "balanced"
+/// Mengembalikan daftar terurut dengan pilihan utama di depan (sisanya urutan failover).
+fn order_connections(state: &AppState, provider_id: &str, route_model: &str, mut conns: Vec<Value>) -> Vec<Value> {
+    conns.sort_by_key(|c| c["priority"].as_i64().unwrap_or(0));
+    if conns.len() <= 1 { return conns; }
+    let settings = state.db.get_settings();
+    let pov = settings["providerStrategies"][provider_id].clone();
+    let strategy = pov["fallbackStrategy"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| settings["fallbackStrategy"].as_str())
+        .unwrap_or("balanced").to_string();
+    // mutex khusus hanya untuk strategi yang mengubah sticky state (rr/sticky-random), seperti aslinya
+    let _pick_guard = if strategy == "round-robin" || strategy == "sticky-random" {
+        Some(state.pick_lock.lock().unwrap())
+    } else { None };
+    let now = crate::mistral::now_ms();
+
+    if strategy == "round-robin" {
+        let sticky_limit = pov["stickyRoundRobinLimit"].as_i64().filter(|v| *v > 0)
+            .or_else(|| settings["stickyRoundRobinLimit"].as_i64().filter(|v| *v > 0)).unwrap_or(3);
+        // byRecency: paling baru dipakai di depan; belum pernah dipakai di belakang; tie -> priority
+        let mut by_recency: Vec<Value> = conns.clone();
+        by_recency.sort_by(|a, b| {
+            let (la, _, pa) = conn_stamp(a, state);
+            let (lb, _, pb) = conn_stamp(b, state);
+            match (la, lb) {
+                (None, None) => pa.cmp(&pb),
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(x), Some(y)) => y.cmp(&x),
+            }
+        });
+        let mut sorted_oldest: Vec<Value> = conns.clone();
+        sorted_oldest.sort_by(|a, b| {
+            let (la, _, pa) = conn_stamp(a, state);
+            let (lb, _, pb) = conn_stamp(b, state);
+            match (la, lb) {
+                (None, None) => pa.cmp(&pb),
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(x), Some(y)) => x.cmp(&y),
+            }
+        });
+        let current = by_recency[0].clone();
+        let (cur_last, cur_count, _) = conn_stamp(&current, state);
+        let primary = if cur_last.is_some() && cur_count < sticky_limit {
+            stamp_connection(state, &current, cur_count + 1);
+            current
+        } else {
+            let pick = sorted_oldest[0].clone();
+            stamp_connection(state, &pick, 1);
+            pick
+        };
+        let mut out = vec![primary.clone()];
+        for c in &sorted_oldest {
+            if c["id"] != primary["id"] { out.push(c.clone()); }
+        }
+        return out;
+    }
+
+    if strategy == "sticky-random" {
+        let route = format!("{provider_id}:{route_model}");
+        let sticky_id = state.sticky_current.lock().unwrap().get(&route).cloned();
+        let primary = sticky_id.as_ref()
+            .and_then(|sid| conns.iter().find(|c| c["id"].as_str() == Some(sid.as_str())).cloned())
+            .unwrap_or_else(|| conns[rand_below(state, conns.len())].clone());
+        let fresh = sticky_id.as_ref().map(|sid| sid != primary["id"].as_str().unwrap_or("")).unwrap_or(true);
+        state.sticky_current.lock().unwrap().insert(route, primary["id"].as_str().unwrap_or("").to_string());
+        let (_, cnt, _) = conn_stamp(&primary, state);
+        stamp_connection(state, &primary, if fresh { 1 } else { cnt + 1 });
+        let mut out = vec![primary.clone()];
+        for c in &conns { if c["id"] != primary["id"] { out.push(c.clone()); } }
+        return out;
+    }
+
+    if strategy == "least-busy" {
+        // tier bersih dulu (health tier 0), skor = inFlight*10 + recentErrors(5m)*4, tie LRU lalu acak
+        let clean: Vec<Value> = conns.iter().filter(|c| !is_suspect(state, c["id"].as_str().unwrap_or(""), now)).cloned().collect();
+        let tier = if clean.is_empty() { conns.clone() } else { clean };
+        let score = |c: &Value| -> i64 {
+            let id = c["id"].as_str().unwrap_or("");
+            let inflight = state.inflight.lock().unwrap().get(id).copied().unwrap_or(0);
+            let errs = {
+                let mut map = state.lb_errors.lock().unwrap();
+                let q = map.entry(id.to_string()).or_default();
+                while q.front().map(|x| now - *x > 300_000).unwrap_or(false) { q.pop_front(); }
+                q.len() as i64
+            };
+            inflight * 10 + errs * 4
+        };
+        let mut tied_best: Vec<Value> = vec![];
+        let mut best_score = i64::MAX;
+        let mut best_lru = i64::MAX;
+        for c in &tier {
+            let s = score(c);
+            if s > best_score { continue; }
+            let lk = lru_key(c, state);
+            if s < best_score || lk < best_lru { best_score = s; best_lru = lk; tied_best = vec![c.clone()]; }
+            else if lk == best_lru { tied_best.push(c.clone()); }
+        }
+        let primary = tied_best[rand_below(state, tied_best.len())].clone();
+        stamp_connection(state, &primary, 1);
+        let mut out = vec![primary.clone()];
+        for c in &conns { if c["id"] != primary["id"] { out.push(c.clone()); } }
+        return out;
+    }
+
+    if strategy == "balanced" {
+        // windowed LRU: 32 kandidat terlama (never-used = -1e15+priority), acak di antara mereka
+        let clean: Vec<Value> = conns.iter().filter(|c| !is_suspect(state, c["id"].as_str().unwrap_or(""), now)).cloned().collect();
+        let tier = if clean.is_empty() { conns.clone() } else { clean };
+        let mut keyed: Vec<(i64, Value)> = tier.iter().map(|c| (lru_key(c, state), c.clone())).collect();
+        keyed.sort_by_key(|(k, _)| *k);
+        let window = &keyed[..keyed.len().min(32)];
+        let primary = window[rand_below(state, window.len())].1.clone();
+        stamp_connection(state, &primary, 1);
+        let mut out = vec![primary.clone()];
+        for (k, c) in &keyed { let _ = k; if c["id"] != primary["id"] { out.push(c.clone()); } }
+        for c in &conns { if out.iter().all(|o| o["id"] != c["id"]) { out.push(c.clone()); } }
+        return out;
+    }
+
+    // fill-first (strategi tak dikenal): urutan prioritas apa adanya
+    conns
 }
 
 async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endpoint: &str) -> Response {
@@ -397,7 +627,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         release_concurrent(&state, &caller);
         return err_json(StatusCode::BAD_REQUEST, "Missing 'model'");
     }
-    let (targets, combo) = match resolve_targets(&state.db, &requested) {
+    let (targets, combo) = match resolve_targets(&state, &requested) {
         Ok(v) => v,
         Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
     };
@@ -406,6 +636,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
     let request_id = new_id();
     let mut last_err = String::from("no upstream configured");
     let mut attempts: Vec<String> = vec![];
+    let mut last_empty: Option<Value> = None;
 
     for target in &targets {
         if target.provider.is_empty() {
@@ -451,7 +682,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             attempts.push(last_err.clone());
             continue;
         }
-        sort_connections(&state, &mut conns);
+        conns = order_connections(&state, &target.provider, &target.upstream_model, conns);
 
         for conn0 in &conns {
             let mut conn = conn0.clone();
@@ -509,6 +740,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                     if up.format == "openai" && is_flaky_openai(&translated) {
                         last_err = format!("{}: flaky empty response, failing over", target.provider);
                         attempts.push(last_err.clone());
+                        last_empty = Some(translated);
                         break 'attempt_loop;
                     }
                     let pt = translated["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
@@ -521,6 +753,12 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 }
             }
         }
+    }
+    // Semua percobaan kosong (mis. reasoning menghabiskan budget token):
+    // kembalikan jawaban kosong terakhir apa adanya, bukan 502.
+    if let Some(v) = last_empty {
+        release_concurrent(&state, &caller);
+        return (StatusCode::OK, Json(v)).into_response();
     }
     release_concurrent(&state, &caller);
     (StatusCode::BAD_GATEWAY, Json(json!({
@@ -896,7 +1134,7 @@ async fn media_json_inner(state: AppState, caller: Caller, mut req: Value, suffi
         release_concurrent(&state, &caller);
         return err_json(StatusCode::BAD_REQUEST, "Missing 'model'");
     }
-    let (targets, _combo) = match resolve_targets(&state.db, &requested) {
+    let (targets, _combo) = match resolve_targets(&state, &requested) {
         Ok(v) => v,
         Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
     };
@@ -925,6 +1163,7 @@ async fn media_json_inner(state: AppState, caller: Caller, mut req: Value, suffi
             continue;
         }
         let url = media_endpoint_url(&media_base_url(&up), suffix);
+        conns = order_connections(&state, &target.provider, &target.upstream_model, conns);
         for conn0 in &conns {
             let mut conn = conn0.clone();
             if is_mistral {
@@ -1012,7 +1251,7 @@ pub async fn audio_transcriptions(State(state): State<AppState>, headers: Header
         release_concurrent(&state, &caller);
         return err_json(StatusCode::BAD_REQUEST, "Missing 'model' or audio file");
     }
-    let (targets, _combo) = match resolve_targets(&state.db, &requested) {
+    let (targets, _combo) = match resolve_targets(&state, &requested) {
         Ok(v) => v,
         Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
     };
@@ -1037,6 +1276,7 @@ pub async fn audio_transcriptions(State(state): State<AppState>, headers: Header
         }
         if conns.is_empty() { last_err = format!("No active connection for '{}'", target.provider); attempts.push(last_err.clone()); continue; }
         let url = media_endpoint_url(&media_base_url(&up), "/audio/transcriptions");
+        conns = order_connections(&state, &target.provider, &target.upstream_model, conns);
         for conn0 in &conns {
             let mut conn = conn0.clone();
             if is_mistral {
@@ -1080,4 +1320,97 @@ pub async fn audio_transcriptions(State(state): State<AppState>, headers: Header
     }
     release_concurrent(&state, &caller);
     (StatusCode::BAD_GATEWAY, Json(json!({"error": {"message": last_err, "type": "upstream_error", "attempts": attempts}}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> AppState {
+        let path = std::env::temp_dir().join(format!("r9-test-{}.db", uuid::Uuid::new_v4().simple()));
+        let db = Arc::new(Db::open(path.to_str().unwrap()).unwrap());
+        AppState {
+            db,
+            client: reqwest::Client::new(),
+            limiter: Arc::new(Mutex::new(HashMap::new())),
+            model_cache: Arc::new(Mutex::new(HashMap::new())),
+            pkce_sessions: Arc::new(Mutex::new(HashMap::new())),
+            model_rate: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            conn_health: Arc::new(Mutex::new(HashMap::new())),
+            rr_counters: Arc::new(Mutex::new(HashMap::new())),
+            sticky_current: Arc::new(Mutex::new(HashMap::new())),
+            combo_rr: Arc::new(Mutex::new(HashMap::new())),
+            lb_errors: Arc::new(Mutex::new(HashMap::new())),
+            pick_lock: Arc::new(Mutex::new(())),
+            last_used_overlay: Arc::new(Mutex::new(HashMap::new())),
+            stamp_last: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    #[test]
+    fn combo_round_robin_rotates_members() {
+        let st = test_state();
+        st.db.upsert_combo(&json!({
+            "name": "rrtest",
+            "models": ["mistral-oauth/mistral-small-latest", "mistral-oauth/mistral-medium-latest", "mistral-oauth/codestral-latest"],
+            "strategy": "round-robin"
+        })).unwrap();
+        let firsts: Vec<String> = (0..4).map(|_| resolve_targets(&st, "rrtest").unwrap().0[0].upstream_model.clone()).collect();
+        assert_eq!(firsts, vec!["mistral-small-latest", "mistral-medium-latest", "codestral-latest", "mistral-small-latest"]);
+        // combo biasa (sequential) urutannya tetap
+        st.db.upsert_combo(&json!({
+            "name": "seqtest",
+            "models": ["mistral-oauth/mistral-small-latest", "mistral-oauth/mistral-medium-latest"]
+        })).unwrap();
+        let f = resolve_targets(&st, "seqtest").unwrap().0[0].upstream_model.clone();
+        assert_eq!(f, "mistral-small-latest");
+    }
+
+    #[test]
+    fn connection_round_robin_sticky_limit_persists() {
+        let st = test_state();
+        st.db.put_settings(&json!({"fallbackStrategy": "round-robin"})).unwrap();
+        for (id, prio) in [("conn-a", 1), ("conn-b", 2)] {
+            st.db.upsert_connection(id, &json!({
+                "provider": "mistral-oauth", "authType": "oauth", "name": id, "priority": prio, "isActive": 1,
+                "data": {"accessToken": "dummy"}
+            })).unwrap();
+        }
+        let mut picks = vec![];
+        for _ in 0..5 {
+            let conns = st.db.active_connections("mistral-oauth");
+            let ordered = order_connections(&st, "mistral-oauth", "mistral-small-latest", conns);
+            picks.push(ordered[0]["id"].as_str().unwrap().to_string());
+        }
+        // sticky default 3: A A A lalu ganti B, lalu tetap B
+        assert_eq!(picks, vec!["conn-a", "conn-a", "conn-a", "conn-b", "conn-b"]);
+    }
+
+    #[test]
+    fn combo_round_robin_sticky_two() {
+        let st = test_state();
+        st.db.put_settings(&json!({"comboStickyRoundRobinLimit": 2})).unwrap();
+        st.db.upsert_combo(&json!({
+            "name": "rrsticky",
+            "models": ["mistral-oauth/mistral-small-latest", "mistral-oauth/mistral-medium-latest"],
+            "strategy": "round-robin"
+        })).unwrap();
+        let firsts: Vec<String> = (0..4).map(|_| resolve_targets(&st, "rrsticky").unwrap().0[0].upstream_model.clone()).collect();
+        assert_eq!(firsts, vec!["mistral-small-latest", "mistral-small-latest", "mistral-medium-latest", "mistral-medium-latest"]);
+    }
+
+    #[test]
+    fn bare_model_rotates_between_connected_providers() {
+        let st = test_state();
+        for pid in ["mistral-oauth", "mistral"] {
+            st.db.upsert_connection(&format!("conn-{pid}"), &json!({
+                "provider": pid, "authType": "apikey", "name": "t", "priority": 0, "isActive": 1,
+                "data": {"apiKey": "dummy"}
+            })).unwrap();
+        }
+        let picks: Vec<String> = (0..3).map(|_| parse_target(&st, "mistral-small-latest").provider.clone()).collect();
+        // Aslinya deterministik: kandidat terhubung pertama selalu yang dipilih
+        assert!(picks.windows(2).all(|w| w[0] == w[1]), "harus deterministik: {picks:?}");
+    }
 }

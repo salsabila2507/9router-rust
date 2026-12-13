@@ -32,6 +32,13 @@ async fn main() -> anyhow::Result<()> {
         model_rate: Arc::new(Mutex::new(HashMap::new())),
         inflight: Arc::new(Mutex::new(HashMap::new())),
         conn_health: Arc::new(Mutex::new(HashMap::new())),
+        rr_counters: Arc::new(Mutex::new(HashMap::new())),
+        sticky_current: Arc::new(Mutex::new(HashMap::new())),
+        combo_rr: Arc::new(Mutex::new(HashMap::new())),
+        lb_errors: Arc::new(Mutex::new(HashMap::new())),
+        pick_lock: Arc::new(Mutex::new(())),
+        last_used_overlay: Arc::new(Mutex::new(HashMap::new())),
+        stamp_last: Arc::new(Mutex::new(0)),
     };
 
     // Listener callback OIDC loopback (port 8766): menerima redirect browser

@@ -34,8 +34,9 @@ Target: paritas fitur penuh. Dokumen ini dicatat dari audit kode asli
 - [ ] Video generation & search providers (endpoint khusus belum ada)
 - [x] Proxy pools: CRUD + test per pool + proxy per koneksi (single pool / proxyUrl langsung) dipakai executor
 - [ ] Rotasi multi-pool per provider (random/round-robin/subset) + health-check massal + cleanup
-- [x] Routing strategy bisa dipilih di settings (`balanced` | `least-busy`); balanced dengan health cooldown (≥3 gagal/60 dtk → terakhir), least-busy urut in-flight
-- [ ] Least-recently-used spread antar akun
+- [x] Strategi seleksi koneksi persis asli (`src/sse/services/auth.js`): `fallbackStrategy` global/per-provider (`settings.providerStrategies`), default **balanced**; round-robin sticky (`stickyRoundRobinLimit` default 3, `lastUsedAt`+`consecutiveUseCount` persisten per koneksi), sticky-random, least-busy (in-flight×10 + error 5m×4, tie LRU), balanced windowed-LRU (window 32, tier sehat dulu, probation suspect 1 jam), fill-first
+- [x] Strategi combo persis asli (`settings.comboStrategies[nama].fallbackStrategy` + `comboStickyRoundRobinLimit` default 1, state {index, consecutiveUseCount} per combo di-reset saat settings berubah): fallback & round-robin
+- [ ] Strategi combo `smart` (System One judge/router model), `fusion` (panel), `capacity` (urut kapasitas), auto-switch capability (vision/pdf/search float ke depan), member pins per koneksi, first-response grace
 - [ ] Anti-flaky guard penuh (retry lintas akun untuk body kosong/JSON terpotong di semua format) — saat ini versi ringan khusus OpenAI
 - [ ] RTK / Headroom token saver (kompresi tool_result)
 - [ ] MITM (`src/mitm`, alias cache), tunnel/cloud sync, pxpipe

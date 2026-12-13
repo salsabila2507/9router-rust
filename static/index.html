@@ -342,6 +342,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <div class="formrow">
         <div class="field"><label>Nama combo</label><input id="cbName" placeholder="mis. utama"></div>
         <div class="field" style="flex:1"><label>Model (provider/model)</label><input id="cbModels" placeholder="jerouter/auto, mistral-oauth/mistral-small-latest" style="width:100%"></div>
+        <div class="field"><label>Strategi urutan</label><select id="cbStrategy"><option value="">Berurutan (failover)</option><option value="round-robin">Round-robin (bergantian)</option></select></div>
         <div class="field"><label>Context window</label><select id="cbCtxMode" onchange="cbCtxChanged()"><option value="">Min (default)</option><option value="max">Max</option><option value="custom">Custom</option></select></div>
         <div class="field" id="cbCtxWrap" style="display:none"><label>Token</label><input id="cbCtxVal" type="number" placeholder="200000" size="10"></div>
         <button onclick="addCombo()">Simpan combo</button>
@@ -396,6 +397,17 @@ canvas#usageChart{width:100%;height:185px;display:block}
     <section id="sec-settings" class="card hidden">
       <h2>Settings</h2>
       <p class="hint">JSON pengaturan global router (tersimpan di tabel <code>settings</code>). Edit lalu simpan — perubahan berlaku untuk request berikutnya.</p>
+      <div class="formrow">
+        <div class="field"><label>Strategi koneksi global (fallbackStrategy)</label><select id="routeStrategy">
+          <option value="balanced">Balanced (default asli)</option>
+          <option value="round-robin">Round-robin (sticky)</option>
+          <option value="sticky-random">Sticky-random</option>
+          <option value="least-busy">Least-busy</option>
+          <option value="fill-first">Fill-first (prioritas)</option></select></div>
+        <div class="field"><label>Sticky RR per koneksi</label><input id="routeSticky" type="number" value="3" size="6"></div>
+        <div class="field"><label>Sticky RR per combo</label><input id="comboSticky" type="number" value="1" size="6"></div>
+        <button class="secondary" onclick="saveRoutingStrategy()">Simpan strategi</button>
+      </div>
       <textarea id="settingsJson" rows="14" style="width:100%;font-family:'JetBrains Mono',monospace;font-size:12.5px" placeholder="{}"></textarea>
       <div class="formrow">
         <button onclick="saveSettings()">Simpan settings</button>
@@ -443,7 +455,13 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <div style="flex:1;min-width:0"><h2 id="pmTitle" style="margin:0;word-break:break-all">Provider</h2><div id="pmMeta" class="hint" style="margin:0"></div></div>
       <button class="danger" onclick="closeProviderModal()">Tutup ✕</button>
     </div>
-    <div id="pmModels" style="margin-top:14px"></div>
+    <div class="formrow" style="margin-top:14px;border-top:2.5px dashed var(--ink);padding-top:12px">
+      <div class="field"><label>Strategi provider ini</label><select id="pmStrategy">
+        <option value="">Ikuti global</option><option value="balanced">Balanced</option><option value="round-robin">Round-robin</option><option value="sticky-random">Sticky-random</option><option value="least-busy">Least-busy</option><option value="fill-first">Fill-first</option></select></div>
+      <div class="field"><label>Sticky RR</label><input id="pmSticky" type="number" size="6" placeholder="3"></div>
+      <button class="secondary small" onclick="saveProviderStrategyModal()">Simpan strategi provider</button>
+    </div>
+    <div id="pmModels" style="margin-top:6px"></div>
   </div>
 </div>
 
@@ -623,7 +641,23 @@ function renderProviders(){
 function pickProvider(id){ show('providers'); $('connProvider').value = id; $('connKey').focus(); toast('Provider ' + id + ' dipilih — tempel API key'); }
 
 /* modal: semua model satu provider + test per model */
+let pmCurrentId = '';
+async function saveProviderStrategyModal(){
+  if(!pmCurrentId) return;
+  const cur = (await api('/api/settings')).settings || {};
+  const ps = {...(cur.providerStrategies || {})};
+  const entry = {...(ps[pmCurrentId] || {})};
+  const strat = $('pmStrategy').value;
+  if(strat) entry.fallbackStrategy = strat; else delete entry.fallbackStrategy;
+  const sl = parseInt($('pmSticky').value, 10); if(sl > 0) entry.stickyRoundRobinLimit = sl;
+  ps[pmCurrentId] = entry; cur.providerStrategies = ps;
+  const r = await api('/api/settings', {method:'PUT', body: JSON.stringify({settings: cur})});
+  if(r.ok !== false){ toast('Strategi ' + pmCurrentId + ' tersimpan'); S.settings = cur; }
+  else toast(r.error || 'Gagal menyimpan', false);
+}
 function openProvider(id){
+  pmCurrentId = id;
+  api('/api/settings').then(r => { const ov = ((r.settings || {}).providerStrategies || {})[id] || {}; const sEl = $('pmStrategy'), iEl = $('pmSticky'); if(sEl) sEl.value = ov.fallbackStrategy || ''; if(iEl) iEl.value = ov.stickyRoundRobinLimit || ''; });
   let p = S.providers.find(x => x.id === id);
   if(!p){
     const n = S.nodes.find(x => x.id === id); if(!n) return;
@@ -750,12 +784,14 @@ function humanError(msg){
 }
 async function pingModel(model){
   const t0 = performance.now();
-  const j = await api('/api/test-chat', {method:'POST', body: JSON.stringify({model, messages:[{role:'user', content:'Reply with exactly: OK'}], max_tokens:32})});
+  const j = await api('/api/test-chat', {method:'POST', body: JSON.stringify({model, messages:[{role:'user', content:'Reply with exactly: OK'}], max_tokens:256})});
   const ms = Math.round(performance.now() - t0);
   if(j.error) return {ok:false, ms, error: String(j.error.message || 'error').slice(0,120)};
-  const c = j.choices?.[0]?.message?.content;
-  const hasText = typeof c === 'string' ? c.trim().length > 0 : Array.isArray(c);
-  return hasText ? {ok:true, ms} : {ok:false, ms, error:'balasan kosong'};
+  const msg = j.choices?.[0]?.message || {};
+  const c = msg.content;
+  const hasText = typeof c === 'string' ? c.trim().length > 0 : Array.isArray(c) && c.length > 0;
+  const hasReasoning = typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim().length > 0;
+  return (hasText || hasReasoning) ? {ok:true, ms} : {ok:false, ms, error:'balasan kosong'};
 }
 async function quickTest(model, btn){
   if(btn){ btn.disabled = true; btn.textContent = '…'; }
@@ -939,18 +975,29 @@ function renderCombos(){
   if(!S.combos.length){ w.className='empty'; w.textContent='Belum ada combo.'; return; }
   w.className='';
   w.innerHTML = `<table><thead><tr><th>Nama</th><th>Model (urutan fallback)</th><th>Context</th><th></th></tr></thead><tbody>${
-    S.combos.map(c => `<tr><td><b>${esc(c.name)}</b></td><td>${(Array.isArray(c.models)?c.models:[]).map(m=>`<span class="chip">${esc(typeof m==='string'?m:(m.model||m.id||''))}</span>`).join(' → ')}</td><td><span class="badge">${esc(c.contextWindowMode || 'min')}${c.contextWindow ? ' · '+c.contextWindow : ''}</span></td><td style="white-space:nowrap"><button class="small mint" onclick="gotoPlayground('${esc(c.name)}')">▶ Test</button> <button class="danger small" onclick="delItem('/api/combos/${esc(c.id)}','combo')">Hapus</button></td></tr>`).join('')
+    S.combos.map(c => `<tr><td><b>${esc(c.name)}</b>${(S.settings?.comboStrategies?.[c.name]?.fallbackStrategy || c.strategy) === 'round-robin' ? ' <span class="badge">round-robin</span>' : ''}</td><td>${(Array.isArray(c.models)?c.models:[]).map(m=>`<span class="chip">${esc(typeof m==='string'?m:(m.model||m.id||''))}</span>`).join(' → ')}</td><td><span class="badge">${esc(c.contextWindowMode || 'min')}${c.contextWindow ? ' · '+c.contextWindow : ''}</span></td><td style="white-space:nowrap"><button class="small mint" onclick="gotoPlayground('${esc(c.name)}')">▶ Test</button> <button class="danger small" onclick="delItem('/api/combos/${esc(c.id)}','combo')">Hapus</button></td></tr>`).join('')
   }</tbody></table>`;
 }
 async function addCombo(){
   const models = $('cbModels').value.split(',').map(s=>s.trim()).filter(Boolean);
   if(!$('cbName').value.trim() || !models.length){ toast('Nama combo dan minimal satu model wajib', false); return; }
   const body = {name: $('cbName').value.trim(), models};
+  const strat = $('cbStrategy').value; if(strat) body.strategy = strat;
   const mode = $('cbCtxMode').value;
   if(mode) body.contextWindowMode = mode;
   if(mode === 'custom'){ const v = parseInt($('cbCtxVal').value, 10); if(v > 0) body.contextWindow = v; }
   const r = await api('/api/combos', {method:'POST', body: JSON.stringify(body)});
-  if(r.combo){ toast('Combo tersimpan'); await loadAll(); }
+  if(r.combo){
+    if(strat){
+      const cur = (await api('/api/settings')).settings || {};
+      const cs = {...(cur.comboStrategies || {})};
+      cs[body.name] = {...(cs[body.name] || {}), fallbackStrategy: strat};
+      cur.comboStrategies = cs;
+      await api('/api/settings', {method:'PUT', body: JSON.stringify({settings: cur})});
+      S.settings = cur;
+    }
+    toast('Combo tersimpan'); await loadAll();
+  }
   else toast(r.error || 'Gagal menyimpan', false);
 }
 
@@ -1072,10 +1119,22 @@ async function loadSettings(force){
   const r = await api('/api/settings');
   S.settings = r.settings || {};
   ta.value = JSON.stringify(S.settings, null, 2);
+  const rs = $('routeStrategy'); if(rs) rs.value = S.settings.fallbackStrategy || 'balanced';
+  const rst = $('routeSticky'); if(rst) rst.value = S.settings.stickyRoundRobinLimit || 3;
+  const cst = $('comboSticky'); if(cst) cst.value = S.settings.comboStickyRoundRobinLimit || 1;
 }
 function formatSettings(){
   try{ $('settingsJson').value = JSON.stringify(JSON.parse($('settingsJson').value || '{}'), null, 2); }
   catch(e){ toast('JSON tidak valid: ' + e.message, false); }
+}
+async function saveRoutingStrategy(){
+  const cur = (await api('/api/settings')).settings || {};
+  cur.fallbackStrategy = $('routeStrategy').value;
+  const sl = parseInt($('routeSticky').value, 10); if(sl > 0) cur.stickyRoundRobinLimit = sl;
+  const cl = parseInt($('comboSticky').value, 10); if(cl > 0) cur.comboStickyRoundRobinLimit = cl;
+  const r = await api('/api/settings', {method:'PUT', body: JSON.stringify({settings: cur})});
+  if(r.ok !== false){ toast('Strategi koneksi: ' + cur.fallbackStrategy); S.settings = cur; $('settingsJson').value = JSON.stringify(cur, null, 2); }
+  else toast(r.error || 'Gagal menyimpan', false);
 }
 async function saveSettings(){
   let parsed;
