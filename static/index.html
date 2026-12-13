@@ -276,7 +276,16 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <div class="formrow">
         <div class="field"><label>Cari model</label><input id="modelsSearch" placeholder="nama model / provider…" oninput="renderModels()" size="38"></div>
         <button class="secondary" onclick="loadAll()">⟳ Muat ulang katalog</button>
+        <button class="pink" id="testAllBtn" onclick="testAllModels()">⚡ Tes Semua Model</button>
+        <button class="danger hidden" id="testCancelBtn" onclick="cancelTestAll()">Berhenti</button>
       </div>
+      <div id="testProgressWrap" class="hidden" style="margin:8px 0">
+        <div style="border:2.5px solid var(--ink);border-radius:999px;height:22px;background:#fff;overflow:hidden;box-shadow:3px 3px 0 var(--ink)">
+          <div id="testProgressBar" style="height:100%;width:0%;background:repeating-linear-gradient(-45deg,var(--yellow) 0 14px,#ffe27a 14px 28px);transition:width .25s"></div>
+        </div>
+        <div id="testProgressTxt" class="hint" style="margin-top:4px"></div>
+      </div>
+      <div id="leaderboardWrap"></div>
       <div id="modelsCount" class="hint"></div>
       <div id="modelsWrap" class="empty">Memuat katalog…</div>
     </section>
@@ -389,7 +398,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
 
 <script>
 let TOK = localStorage.getItem('token') || '';
-let S = {providers:[], connections:[], nodes:[], combos:[], keys:[], injections:[], usage:null, models:[], settings:null};
+let S = {providers:[], connections:[], nodes:[], combos:[], keys:[], injections:[], usage:null, models:[], settings:null, testResults:{}, lastTestRun:[]};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const mask = v => { v = String(v||''); return v.length > 8 ? v.slice(0,4)+'…'+v.slice(-4) : (v ? '••••' : '—'); };
@@ -645,10 +654,19 @@ async function addNode(){
 }
 
 /* ---------- models ---------- */
-function renderModels(){
+function filteredModels(){
   const q = ($('modelsSearch').value || '').toLowerCase();
-  const list = S.models.filter(m => !q || m.id.toLowerCase().includes(q) || (m.owned_by||'').toLowerCase().includes(q));
-  $('modelsCount').textContent = `${list.length} model bisa dipanggil (dari /v1/models)`;
+  return S.models.filter(m => !q || m.id.toLowerCase().includes(q) || (m.owned_by||'').toLowerCase().includes(q));
+}
+function resultBadge(modelId){
+  const r = S.testResults[modelId];
+  if(!r) return '<span class="hint">belum dites</span>';
+  if(r.ok) return `<span class="badge on">⚡ ${r.ms} ms</span>`;
+  return `<span class="badge off" title="${esc(r.error||'')}">gagal</span>`;
+}
+function renderModels(){
+  const list = filteredModels();
+  $('modelsCount').textContent = `${list.length} model bisa dipanggil (dari /v1/models) — ⚡ Tes = test cepat 1 model di sini, ▶ Playground = buka ruang test lengkap`;
   const w = $('modelsWrap');
   if(!list.length){ w.className='empty'; w.textContent = S.models.length ? 'Tidak ada model yang cocok.' : 'Katalog kosong — hubungkan satu provider dulu (tab Providers/Custom/OAuth).'; return; }
   w.className='';
@@ -656,9 +674,74 @@ function renderModels(){
   for(const m of list){ const g = m.owned_by || 'lainnya'; if(!groups.has(g)) groups.set(g, []); groups.get(g).push(m); }
   w.innerHTML = [...groups.entries()].map(([owner, ms]) => `
     <h3 style="margin-top:18px">${esc(owner)} <span class="badge">${ms.length} model</span></h3>
-    <table><thead><tr><th>Model ID</th><th></th></tr></thead><tbody>${
-      ms.map(m => `<tr><td><code>${esc(m.id)}</code></td><td style="text-align:right"><button class="small mint" onclick="gotoPlayground('${esc(m.id)}')">▶ Test</button></td></tr>`).join('')
+    <table><thead><tr><th>Model ID</th><th>Hasil tes</th><th></th></tr></thead><tbody>${
+      ms.map(m => `<tr><td><code>${esc(m.id)}</code></td><td>${resultBadge(m.id)}</td><td style="text-align:right;white-space:nowrap"><button class="small pink" onclick="quickTest('${esc(m.id)}', this)">⚡ Tes</button> <button class="small mint" onclick="gotoPlayground('${esc(m.id)}')">▶ Playground</button></td></tr>`).join('')
     }</tbody></table>`).join('');
+  renderLeaderboard();
+}
+
+/* ---------- test 1 per 1 + tes semua + leaderboard ---------- */
+async function pingModel(model){
+  const t0 = performance.now();
+  const j = await api('/api/test-chat', {method:'POST', body: JSON.stringify({model, messages:[{role:'user', content:'Reply with exactly: OK'}], max_tokens:32})});
+  const ms = Math.round(performance.now() - t0);
+  if(j.error) return {ok:false, ms, error: String(j.error.message || 'error').slice(0,120)};
+  const c = j.choices?.[0]?.message?.content;
+  const hasText = typeof c === 'string' ? c.trim().length > 0 : Array.isArray(c);
+  return hasText ? {ok:true, ms} : {ok:false, ms, error:'balasan kosong'};
+}
+async function quickTest(model, btn){
+  if(btn){ btn.disabled = true; btn.textContent = '…'; }
+  const r = await pingModel(model);
+  S.testResults[model] = {...r, at: new Date().toISOString()};
+  renderModels();
+  toast(r.ok ? `${model}: OK (${r.ms} ms)` : `${model}: gagal — ${r.error}`, r.ok);
+}
+let testAllCancel = false;
+function cancelTestAll(){ testAllCancel = true; }
+async function testAllModels(){
+  const list = filteredModels();
+  if(!list.length){ toast('Tidak ada model untuk dites (filter kosong?)', false); return; }
+  if(!confirm(`Tes ${list.length} model satu per satu secara berurutan? Ini bisa memakan waktu beberapa menit.`)) return;
+  testAllCancel = false;
+  S.lastTestRun = [];
+  $('testAllBtn').disabled = true;
+  $('testCancelBtn').classList.remove('hidden');
+  $('testProgressWrap').classList.remove('hidden');
+  let done = 0, okCount = 0;
+  for(const m of list){
+    if(testAllCancel) break;
+    $('testProgressTxt').textContent = `Mengetes ${done + 1}/${list.length}: ${m.id}…`;
+    const r = await pingModel(m.id);
+    S.testResults[m.id] = {...r, at: new Date().toISOString()};
+    S.lastTestRun.push(m.id);
+    if(r.ok) okCount++;
+    done++;
+    $('testProgressBar').style.width = Math.round(done / list.length * 100) + '%';
+    $('testProgressTxt').textContent = `${done}/${list.length} dites · ${okCount} berhasil · terakhir: ${m.id} (${r.ms} ms${r.ok ? '' : ', gagal'})`;
+    renderModels();
+  }
+  $('testAllBtn').disabled = false;
+  $('testCancelBtn').classList.add('hidden');
+  $('testProgressTxt').textContent = testAllCancel
+    ? `Dihentikan. ${done}/${list.length} dites, ${okCount} berhasil.`
+    : `Selesai. ${done}/${list.length} dites, ${okCount} berhasil, ${done-okCount} gagal.`;
+  renderLeaderboard();
+  toast(`Tes semua selesai: ${okCount}/${done} berhasil`, okCount > 0);
+}
+function renderLeaderboard(){
+  const w = $('leaderboardWrap'); if(!w) return;
+  const ids = S.lastTestRun.filter(id => S.testResults[id]);
+  if(!ids.length){ w.innerHTML = ''; return; }
+  const ownerOf = id => (S.models.find(m => m.id === id)?.owned_by) || '-';
+  const rows = ids.map(id => ({id, owner: ownerOf(id), ...S.testResults[id]}));
+  rows.sort((a,b) => (a.ok === b.ok) ? (a.ms - b.ms || a.id.localeCompare(b.id)) : (a.ok ? -1 : 1));
+  const medal = ['#ffd02f','#d7dce6','#ffa987'];
+  w.innerHTML = `<div class="card yellow" style="margin-top:18px"><h2>🏆 Leaderboard — respons tercepat</h2>
+    <p class="hint">Dari tes terakhir (${ids.length} model). Diukur dari dashboard ini ke upstream lewat router.</p>
+    <table><thead><tr><th>#</th><th>Model</th><th>Provider</th><th>Latensi</th><th>Status</th></tr></thead><tbody>${
+      rows.map((r,i) => `<tr><td><span class="badge" style="background:${medal[i]||'#fff'};font-size:13px">#${i+1}</span></td><td><code>${esc(r.id)}</code></td><td>${esc(r.owner)}</td><td><b>${r.ms} ms</b></td><td>${r.ok ? '<span class="badge on">OK</span>' : '<span class="badge off">gagal</span> <span class="hint">'+esc(r.error||'')+'</span>'}</td></tr>`).join('')
+    }</tbody></table></div>`;
 }
 
 /* ---------- playground ---------- */
