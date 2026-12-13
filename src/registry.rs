@@ -24,7 +24,9 @@ pub fn canonical_provider(id: &str) -> String {
 pub fn detect_format(base_url: &str, provider_id: &str) -> String {
     let b = base_url.to_lowercase();
     let p = provider_id.to_lowercase();
-    if p == "codex" || b.contains("/backend-api/codex") {
+    if p == "opencode" || p == "oc" {
+        "opencode".into()
+    } else if p == "codex" || b.contains("/backend-api/codex") {
         "codex".into()
     } else if b.contains("anthropic.com") || p.contains("anthropic") || p.contains("claude") {
         "claude".into()

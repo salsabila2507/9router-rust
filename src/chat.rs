@@ -26,6 +26,8 @@ pub struct AppState {
     pub sticky_current: Arc<Mutex<HashMap<String, String>>>,
     pub combo_rr: Arc<Mutex<HashMap<String, (usize, usize)>>>,
     pub combo_sticky: Arc<Mutex<crate::systemone::StickyStore>>,
+    pub opencode_sessions: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    pub opencode_translated: Arc<Mutex<HashMap<String, (String, i64)>>>,
     pub lb_errors: Arc<Mutex<HashMap<String, VecDeque<i64>>>>,
     pub pick_lock: Arc<Mutex<()>>,
     pub last_used_overlay: Arc<Mutex<HashMap<String, i64>>>,
@@ -436,13 +438,62 @@ fn conn_key(conn: &Value) -> String {
         .find_map(|k| plain[k].as_str()).unwrap_or("").to_string()
 }
 
-fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, upstream_model: &str, req: &Value, conn: &Value, stream: bool) -> (reqwest::RequestBuilder, Option<std::collections::HashMap<String, String>>) {
+fn build_request(state: &AppState, client: &reqwest::Client, up: &Upstream, provider_id: &str, upstream_model: &str, req: &Value, conn: &Value, stream: bool, session_hint: Option<&str>) -> (reqwest::RequestBuilder, Option<std::collections::HashMap<String, String>>) {
     let key = conn_key(conn);
     let mut body: Value;
     let mut url: String;
     let mut rb: reqwest::RequestBuilder;
     let mut cloak_map: Option<std::collections::HashMap<String, String>> = None;
     match up.format.as_str() {
+        "opencode" => {
+            let lane = crate::opencode::lane_for(upstream_model);
+            url = crate::opencode::lane_url(&lane);
+            let identity = format!("opencode:conn:{}", conn["id"].as_str().unwrap_or("noauth"));
+            let session = {
+                let mut s1 = state.opencode_sessions.lock().unwrap();
+                let mut s2 = state.opencode_translated.lock().unwrap();
+                crate::opencode::resolve_session(&mut s1, &mut s2, &identity, session_hint)
+            };
+            match lane {
+                crate::opencode::Lane::Responses => {
+                    let (mut b, _lite) = crate::codex::openai_to_responses(req, upstream_model, &session);
+                    if let Some(o) = b.as_object_mut() { o.remove("include"); }
+                    if let Some(input) = b["input"].as_array_mut() {
+                        input.retain(|i| i["type"] != "reasoning");
+                        for item in input.iter_mut() {
+                            if let Some(o) = item.as_object_mut() {
+                                o.remove("encrypted_content");
+                                o.remove("reasoning_encrypted_content");
+                            }
+                        }
+                    }
+                    body = b;
+                    let m = crate::opencode::apply_fingerprint(&mut body, true, false);
+                    if !m.is_empty() { cloak_map = Some(m); }
+                }
+                crate::opencode::Lane::Messages => {
+                    body = translate::openai_to_claude(req, upstream_model);
+                    body["stream"] = json!(true);
+                    let m = crate::opencode::apply_fingerprint(&mut body, false, true);
+                    if !m.is_empty() { cloak_map = Some(m); }
+                }
+                crate::opencode::Lane::Chat => {
+                    body = req.clone();
+                    body["model"] = json!(crate::opencode::base_model_id(upstream_model));
+                    body["stream"] = json!(true);
+                    if body["reasoning_effort"] == "auto" {
+                        if let Some(o) = body.as_object_mut() { o.remove("reasoning_effort"); }
+                    }
+                    crate::opencode::inject_reasoning(&mut body);
+                    let m = crate::opencode::apply_fingerprint(&mut body, false, false);
+                    if !m.is_empty() { cloak_map = Some(m); }
+                }
+            }
+            rb = client.post(&url);
+            for (k, v) in crate::opencode::headers_for(&session, &lane) {
+                rb = rb.header(k, v);
+            }
+        }
         "codex" => {
             url = registry::chat_url(&up.url.clone(), "codex", upstream_model);
             let session = conn["id"].as_str().unwrap_or("default").to_string();
@@ -810,6 +861,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
         let is_codex = target.provider == crate::codex::PROVIDER_ID;
         let is_claude = target.provider == crate::anthropic::PROVIDER_ID;
+        let is_opencode = target.provider == crate::opencode::PROVIDER_ID;
         let is_glm = target.provider == crate::glm::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
             Some(u) => u,
@@ -822,6 +874,10 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                 if synth["data"]["apiKey"].is_null() { synth["data"]["apiKey"] = json!(""); }
                 conns = vec![synth];
             }
+        }
+        if conns.is_empty() && is_opencode {
+            // Lane gratis upstream: virtual connection tanpa kredensial (Bearer public)
+            conns = vec![json!({"id":"noauth","provider":target.provider,"data":{"accessToken":"public"}})];
         }
         if conns.is_empty() {
             last_err = format!("No active connection for provider '{}'", target.provider);
@@ -865,11 +921,12 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
 
             let mut attempt = 0;
             let mut codex_retries = 0;
+            let mut oc_retries = 0;
             'attempt_loop: loop {
                 attempt += 1;
                 inflight_inc(&state, conn["id"].as_str().unwrap_or(""));
                 let proxy_client = client_for_conn(&state, &conn);
-                let (rb, cloak_map) = build_request(&proxy_client, &up, &target.provider, &target.upstream_model, &req, &conn, stream);
+                let (rb, cloak_map) = build_request(&state, &proxy_client, &up, &target.provider, &target.upstream_model, &req, &conn, stream, caller.session_id.as_deref());
                 let mut resp = match rb.send().await {
                     Ok(r) => r,
                     Err(e) => { inflight_dec(&state, conn["id"].as_str().unwrap_or("")); health_fail(&state, conn["id"].as_str().unwrap_or("")); last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); break 'attempt_loop; }
@@ -894,6 +951,21 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                             Err(e) => { last_err = e; attempts.push(last_err.clone()); break 'attempt_loop; }
                         }
                     }
+                    if is_opencode && status.as_u16() == 429 {
+                        let txt429 = resp.text().await.unwrap_or_default();
+                        let lower = txt429.to_lowercase();
+                        let quota = lower.contains("freeusagelimit") || lower.contains("reset");
+                        let overloaded = lower.contains("overload");
+                        if overloaded && !quota && oc_retries < 8 {
+                            let delay = std::cmp::min(800u64 << oc_retries, 4000);
+                            oc_retries += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            continue 'attempt_loop;
+                        }
+                        last_err = format!("{} returned HTTP 429: {}", target.provider, &txt429[..txt429.len().min(300)]);
+                        attempts.push(last_err.clone());
+                        break 'attempt_loop;
+                    }
                     let txt = resp.text().await.unwrap_or_default();
                     last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
                     attempts.push(last_err.clone());
@@ -917,6 +989,29 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                                 break 'attempt_loop;
                             }
                         }
+                    } else if is_opencode {
+                        let text = resp.text().await.unwrap_or_default();
+                        let lane = crate::opencode::lane_for(&target.upstream_model);
+                        let assembled = match lane {
+                            crate::opencode::Lane::Responses => crate::codex::assemble_responses_sse(&text, &requested),
+                            crate::opencode::Lane::Messages => {
+                                match crate::opencode::assemble_claude_sse(&text, cloak_map.as_ref()) {
+                                    Ok(claude_msg) => Ok(translate::claude_to_openai_with_map(&claude_msg, &requested, cloak_map.as_ref())),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            crate::opencode::Lane::Chat => match crate::opencode::assemble_openai_sse(&text, &requested) {
+                                Ok(mut v) => {
+                                    if let Some(m) = &cloak_map { crate::opencode::restore_tool_names(&mut v, m); }
+                                    Ok(v)
+                                }
+                                Err(e) => Err(e),
+                            },
+                        };
+                        match assembled {
+                            Ok(v) => v,
+                            Err(msg) => { last_err = format!("{}: {}", target.provider, msg); attempts.push(last_err.clone()); break 'attempt_loop; }
+                        }
                     } else {
                         match resp.json().await {
                             Ok(v) => v,
@@ -929,7 +1024,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                         _ => { let mut x = v.clone(); x["model"] = json!(requested); x }
                     };
                     if is_mistral { crate::mistral::normalize_openai_response(&mut translated); }
-                    if up.format == "openai" && is_flaky_openai(&translated) {
+                    if (up.format == "openai" || is_opencode) && is_flaky_openai(&translated) {
                         last_err = format!("{}: flaky empty response, failing over", target.provider);
                         attempts.push(last_err.clone());
                         last_empty = Some(translated);
@@ -1041,6 +1136,13 @@ fn stream_response(
         }
     }
 
+    let eff_fmt = if up.format == "opencode" {
+        match crate::opencode::lane_for(&target.upstream_model) {
+            crate::opencode::Lane::Responses => "codex".to_string(),
+            crate::opencode::Lane::Messages => "claude".to_string(),
+            crate::opencode::Lane::Chat => "opencode-chat".to_string(),
+        }
+    } else { up.format.clone() };
     let init = S {
         stream: Box::pin(resp.bytes_stream()),
         buf: String::new(),
@@ -1055,7 +1157,7 @@ fn stream_response(
         tool_count: 0,
         claude_stop: None,
         name_map: tool_name_map,
-        fmt: up.format.clone(),
+        fmt: eff_fmt,
         model: requested.to_string(),
         id: request_id.to_string(),
         provider: target.provider.clone(),
@@ -1158,8 +1260,17 @@ fn stream_response(
                         }
                         let c = crate::mistral::transform_stream_chunk(&parsed);
                         out.extend_from_slice(format!("data: {}\n\n", c).as_bytes());
+                    } else if st.fmt == "opencode-chat" {
+                        if let Some(u) = parsed.get("usage") {
+                            st.pt = u["prompt_tokens"].as_i64().unwrap_or(st.pt);
+                            st.ct = u["completion_tokens"].as_i64().unwrap_or(st.ct);
+                        }
+                        let mut c = parsed.clone();
+                        if let Some(m) = &st.name_map { crate::opencode::restore_tool_names(&mut c, m); }
+                        out.extend_from_slice(format!("data: {}\n\n", c).as_bytes());
                     } else if st.fmt == "codex" {
-                        if let Some(c) = crate::codex::responses_event_to_chunk(&parsed, &st.model, &mut st.codex) {
+                        if let Some(mut c) = crate::codex::responses_event_to_chunk(&parsed, &st.model, &mut st.codex) {
+                            if let Some(m) = &st.name_map { crate::opencode::restore_tool_names(&mut c, m); }
                             if let Some(u) = &st.codex.usage {
                                 st.pt = u["prompt_tokens"].as_i64().unwrap_or(st.pt);
                                 st.ct = u["completion_tokens"].as_i64().unwrap_or(st.ct);
@@ -1307,6 +1418,10 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
     let mut providers_with_conn: Vec<String> = vec![];
     for c in &conns { if c["isActive"].as_i64().unwrap_or(1) == 1 { providers_with_conn.push(c["provider"].as_str().unwrap_or("").to_string()); } }
     providers_with_conn.sort(); providers_with_conn.dedup();
+    // Lane gratis opencode: selalu terhubung secara virtual (Bearer public)
+    if registry::find_provider("opencode").is_some() && !providers_with_conn.iter().any(|x| x == "opencode") {
+        providers_with_conn.push("opencode".to_string());
+    }
     for pid in &providers_with_conn {
         if let Some(node) = state.db.get_node(pid) {
             let base = node["data"]["baseUrl"].as_str().unwrap_or("").to_string();
@@ -1319,6 +1434,33 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
             continue;
         }
         if let Some(p) = registry::find_provider(pid) {
+            if pid == "opencode" {
+                // Free lane: katalog live dari inference models (hanya type chat), cache 60s
+                let murl = "https://opencode.ai/inference/v1/models";
+                let cached = state.model_cache.lock().unwrap().get(murl).cloned();
+                let ids: Vec<String> = if let Some((at, v)) = cached.filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60)) {
+                    v
+                } else {
+                    let mut out: Vec<String> = vec![];
+                    if let Ok(resp) = state.client.get(murl).bearer_auth("public").send().await {
+                        if resp.status().is_success() {
+                            if let Ok(v) = resp.json::<Value>().await {
+                                if let Some(arr) = v["data"].as_array() {
+                                    for m in arr {
+                                        let ty = m["type"].as_str().unwrap_or("chat");
+                                        if ty == "chat" {
+                                            if let Some(mid) = m["id"].as_str() { out.push(mid.to_string()); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    state.model_cache.lock().unwrap().insert(murl.to_string(), (std::time::Instant::now(), out.clone()));
+                    out
+                };
+                for mid in ids { push(format!("opencode/{mid}"), pid, &mut seen, &mut data); }
+            }
             // mistral-oauth: model live dari katalog akun tidak selalu memuat semua seed
             // (mis. GLM vibe-free), jadi seed selalu ditampilkan; live fetch dilewati.
             if p["passthrough"].as_bool().unwrap_or(false) && pid != crate::mistral::PROVIDER_ID {
@@ -1626,6 +1768,8 @@ mod tests {
             sticky_current: Arc::new(Mutex::new(HashMap::new())),
             combo_rr: Arc::new(Mutex::new(HashMap::new())),
             combo_sticky: Arc::new(Mutex::new(HashMap::new())),
+            opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
+            opencode_translated: Arc::new(Mutex::new(HashMap::new())),
             lb_errors: Arc::new(Mutex::new(HashMap::new())),
             pick_lock: Arc::new(Mutex::new(())),
             last_used_overlay: Arc::new(Mutex::new(HashMap::new())),

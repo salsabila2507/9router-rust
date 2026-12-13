@@ -5636,7 +5636,7 @@
  {
   "id": "opencode",
   "alias": "oc",
-  "authType": "apikey",
+  "authType": "none",
   "category": "free",
   "baseUrl": "https://opencode.ai",
   "passthrough": true,

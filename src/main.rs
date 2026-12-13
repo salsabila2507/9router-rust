@@ -5,6 +5,7 @@ mod anthropic;
 mod glm;
 mod codex;
 mod mistral;
+mod opencode;
 mod systemone;
 mod registry;
 mod translate;
@@ -40,6 +41,8 @@ async fn main() -> anyhow::Result<()> {
         sticky_current: Arc::new(Mutex::new(HashMap::new())),
         combo_rr: Arc::new(Mutex::new(HashMap::new())),
         combo_sticky: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        opencode_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        opencode_translated: Arc::new(Mutex::new(std::collections::HashMap::new())),
         lb_errors: Arc::new(Mutex::new(HashMap::new())),
         pick_lock: Arc::new(Mutex::new(())),
         last_used_overlay: Arc::new(Mutex::new(HashMap::new())),

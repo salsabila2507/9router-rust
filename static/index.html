@@ -628,7 +628,7 @@ function drawChart(){
 window.addEventListener('resize', () => drawChart());
 
 /* ---------- providers ---------- */
-function badgeAuth(a){ const k = a==='oauth'?'oauth':(a==='apikey'?'apikey':'free'); return `<span class="badge ${k}">${esc(a||'-')}</span>`; }
+function badgeAuth(a){ const k = a==='oauth'?'oauth':(a==='apikey'?'apikey':'free'); const label = a==='none' ? 'gratis' : (a||'-'); return `<span class="badge ${k}">${esc(label)}</span>`; }
 function allNodeModels(n){
   const ids = new Set(nodeModels(n.id));
   for(const m of (n.data?.models || [])) ids.add(typeof m === 'string' ? m : (m.id || ''));
@@ -642,7 +642,7 @@ function nodeModels(id){
 }
 function renderProviders(){
   const q = ($('pq').value || '').toLowerCase();
-  const connected = new Set([...S.connections.map(c => c.provider), ...S.nodes.map(n => n.id)]);
+  const connected = new Set([...S.connections.map(c => c.provider), ...S.nodes.map(n => n.id), ...(S.providers.some(p => p.id === 'opencode') ? ['opencode'] : [])]);
   const onlyConn = $('provConnectedOnly')?.checked;
   // registry + custom nodes digabung; yang terhubung selalu paling atas
   let items = S.providers.map(p => ({p, isNode:false, conn: connected.has(p.id)}));

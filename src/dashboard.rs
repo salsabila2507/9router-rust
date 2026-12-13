@@ -480,6 +480,17 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
         };
     }
+    if provider == crate::opencode::PROVIDER_ID {
+        // Free lane: katalog inference models dengan Bearer public
+        return match s.client.get("https://opencode.ai/inference/v1/models").bearer_auth("public").send().await {
+            Ok(r) => {
+                let st = r.status().as_u16();
+                let txt = r.text().await.unwrap_or_default();
+                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+            }
+            Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
+        };
+    }
     if provider == crate::mistral::PROVIDER_ID {
         // Test Mistral: GET https://api.mistral.ai/v1/models dengan Bearer id_token (+refresh bila perlu)
         let conn = body["connectionId"].as_str()
