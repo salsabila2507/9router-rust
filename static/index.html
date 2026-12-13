@@ -133,6 +133,12 @@ input[type=range]{box-shadow:none;border:0;padding:0;accent-color:var(--ink)}
 .step{flex:1;min-width:185px;background:#fff;border:2.5px solid var(--ink);border-radius:16px;box-shadow:4px 4px 0 var(--ink);padding:14px 16px;font-size:13.5px;line-height:1.55;font-weight:600}
 .step b{font-family:"Archivo Black",sans-serif;font-size:16px}
 canvas#usageChart{width:100%;height:185px;display:block}
+.choiceRow{display:flex;gap:14px;flex-wrap:wrap;margin:14px 0}
+.choiceCard{flex:1;min-width:220px;text-align:left;background:#fff;border:3px solid var(--ink);border-radius:18px;box-shadow:4px 4px 0 var(--ink);padding:16px 18px;cursor:pointer;transition:.12s;color:var(--ink)}
+.choiceCard:hover{transform:translate(-1px,-1px);box-shadow:5px 5px 0 var(--ink)}
+.choiceCard.sel{background:var(--ink);color:var(--yellow);box-shadow:6px 6px 0 var(--ink)}
+.choiceCard .ct{font-family:"Archivo Black",sans-serif;font-size:16px;text-transform:uppercase}
+.choiceCard .cd{font-size:13px;font-weight:600;opacity:.85;margin-top:4px;line-height:1.5}
 @media(max-width:840px){
   #app{flex-direction:column}
   aside{width:auto;height:auto;position:static;flex:none;border-right:0;border-bottom:3px solid var(--ink)}
@@ -293,25 +299,38 @@ canvas#usageChart{width:100%;height:185px;display:block}
     <!-- ===== Playground / Test Model ===== -->
     <section id="sec-playground" class="card hidden">
       <h2>Test Model</h2>
-      <p class="hint">Kirim satu chat completion lewat router (jalur yang sama dengan <code>/v1/chat/completions</code>) dan lihat balasannya di sini.</p>
-      <div class="formrow">
-        <div class="field" style="flex:1;min-width:280px"><label>Model</label><select id="pgModel" style="width:100%"></select></div>
-        <div class="field"><label>Temperature</label><input id="pgTemp" type="range" min="0" max="2" step="0.1" value="0.7" oninput="document.getElementById('pgTempVal').textContent=this.value"><span id="pgTempVal" class="hint">0.7</span></div>
-        <div class="field"><label>Max tokens</label><input id="pgMax" type="number" value="1024" size="8"></div>
-        <div class="field"><label>Streaming</label><label class="switch" style="margin-top:6px"><input type="checkbox" id="pgStream"><span class="track"></span></label></div>
+      <p class="hint">Pilih salah satu dari dua cara ini:</p>
+      <div class="choiceRow">
+        <button class="choiceCard sel" id="pgModeQuick" onclick="setPgMode('quick')" style="box-shadow:4px 4px 0 var(--ink)">
+          <span class="ct">1 · Tes Cepat ⚡</span><div class="cd">Cuma cek model ini bisa jawab atau tidak, dan seberapa cepat. Satu klik, selesai.</div>
+        </button>
+        <button class="choiceCard" id="pgModeChat" onclick="setPgMode('chat')" style="box-shadow:4px 4px 0 var(--ink)">
+          <span class="ct">2 · Ngobrol Bebas</span><div class="cd">Tulis pesan apa pun ke modelnya dan lihat jawabannya.</div>
+        </button>
       </div>
-      <div class="field"><label>System prompt (opsional)</label><input id="pgSystem" placeholder="Kamu asisten yang…" style="width:100%"></div>
-      <div class="field"><label>Pesan user</label><textarea id="pgPrompt" rows="3" style="width:100%" placeholder="Tulis pesan tes…">Reply with exactly: OK</textarea></div>
-      <div class="formrow">
-        <button onclick="runPlayground()" id="pgSend">▶ Jalankan test</button>
-        <button class="secondary" onclick="setPgPrompt('Reply with exactly: OK')">Preset: OK</button>
-        <button class="secondary" onclick="setPgPrompt('Hitung 17 * 23, jawab angka saja')">Preset: hitung</button>
-        <button class="secondary" onclick="setPgPrompt('Jelaskan apa itu neo-brutalism dalam 2 kalimat')">Preset: jelaskan</button>
-        <span id="pgLatency" class="hint"></span>
+      <div class="field" style="margin-top:10px"><label>1 · Pilih model</label>
+        <select id="pgModel" style="width:100%;font-size:15px;padding:13px"></select></div>
+      <div class="field" style="margin-top:12px"><label>2 · Tulis pesanmu</label>
+        <textarea id="pgPrompt" rows="4" style="width:100%;font-size:15px" placeholder="contoh: Halo! Balas singkat saja.">Reply with exactly: OK</textarea></div>
+      <div class="formrow" style="gap:8px">
+        <button onclick="setPgPrompt('Reply with exactly: OK')">Balas OK</button>
+        <button class="secondary" onclick="setPgPrompt('Hitung 17 * 23, jawab angka saja.')">Hitung cepat</button>
+        <button class="secondary" onclick="setPgPrompt('Jelaskan apa itu neo-brutalism dalam 2 kalimat.')">Jelaskan sesuatu</button>
       </div>
-      <div id="pgStatus" class="hint"></div>
-      <div class="outbox" id="pgOutput"></div>
-      <details style="margin-top:12px"><summary style="font-weight:700;cursor:pointer">Respons mentah (JSON)</summary><pre id="pgRaw">(kosong)</pre></details>
+      <button class="pink" id="pgSend" onclick="runPlayground()" style="width:100%;padding:16px;font-size:16px;margin-top:6px">▶ Tes Cepat Sekarang</button>
+      <p id="pgStatus" class="hint" style="font-size:14px;margin-top:10px"></p>
+      <div class="outbox" id="pgOutput" style="font-family:'Space Grotesk',sans-serif;font-size:15.5px"></div>
+      <details style="margin-top:14px">
+        <summary style="font-weight:700;cursor:pointer">⚙ Pengaturan lanjutan &amp; data teknis</summary>
+        <div class="formrow" style="margin-top:10px">
+          <div class="field"><label>Kreativitas (temperature)</label><input id="pgTemp" type="range" min="0" max="2" step="0.1" value="0.7" oninput="document.getElementById('pgTempVal').textContent=this.value"><span id="pgTempVal" class="hint">0.7</span></div>
+          <div class="field"><label>Panjang jawaban maks.</label><input id="pgMax" type="number" value="1024" size="9"></div>
+          <div class="field"><label>Jawaban mengalir (streaming)</label><label class="switch" style="margin-top:8px"><input type="checkbox" id="pgStream"><span class="track"></span></label></div>
+        </div>
+        <div class="field"><label>System prompt (opsional)</label><input id="pgSystem" placeholder="Kamu asisten yang…" style="width:100%"></div>
+        <p class="hint">Waktu pemrosesan: <span id="pgLatency">—</span></p>
+        <pre id="pgRaw">(kosong)</pre>
+      </details>
     </section>
 
     <!-- ===== Combos ===== -->
@@ -661,7 +680,7 @@ function filteredModels(){
 function resultBadge(modelId){
   const r = S.testResults[modelId];
   if(!r) return '<span class="hint">belum dites</span>';
-  if(r.ok) return `<span class="badge on">⚡ ${r.ms} ms</span>`;
+  if(r.ok) return `<span class="badge on">⚡ ${fmtDur(r.ms)}</span>`;
   return `<span class="badge off" title="${esc(r.error||'')}">gagal</span>`;
 }
 function renderModels(){
@@ -681,6 +700,16 @@ function renderModels(){
 }
 
 /* ---------- test 1 per 1 + tes semua + leaderboard ---------- */
+function fmtDur(ms){ const s = ms/1000; return (s < 10 ? s.toFixed(2) : s.toFixed(1)).replace('.', ',') + ' dtk'; }
+function humanError(msg){
+  const m = String(msg || '');
+  if(m.includes('tier_not_allowed') || m.includes('not available in your subscription')) return 'Model ini tidak tersedia di paket akunmu. Coba model lain dari halaman Models.';
+  if(m.includes('no API plan') || m.includes('402')) return 'Akunmu belum punya paket API aktif untuk panggilan ini.';
+  if(m.includes('401') || m.includes('Invalid API')) return 'Kunci/token ditolak. Sambungkan ulang providernya di tab Providers/OAuth.';
+  if(m.includes('timed out') || m.includes('timeout')) return 'Waktu habis menunggu jawaban. Coba lagi sebentar.';
+  if(m.includes('Unknown model') || m.includes('No active connection')) return 'Model ini belum terhubung ke provider mana pun. Hubungkan providernya dulu.';
+  return m.slice(0, 220);
+}
 async function pingModel(model){
   const t0 = performance.now();
   const j = await api('/api/test-chat', {method:'POST', body: JSON.stringify({model, messages:[{role:'user', content:'Reply with exactly: OK'}], max_tokens:32})});
@@ -695,7 +724,7 @@ async function quickTest(model, btn){
   const r = await pingModel(model);
   S.testResults[model] = {...r, at: new Date().toISOString()};
   renderModels();
-  toast(r.ok ? `${model}: OK (${r.ms} ms)` : `${model}: gagal — ${r.error}`, r.ok);
+  toast(r.ok ? `${model}: berhasil jawab dalam ${fmtDur(r.ms)}` : `${model}: gagal — ${humanError(r.error)}`, r.ok);
 }
 let testAllCancel = false;
 function cancelTestAll(){ testAllCancel = true; }
@@ -718,7 +747,7 @@ async function testAllModels(){
     if(r.ok) okCount++;
     done++;
     $('testProgressBar').style.width = Math.round(done / list.length * 100) + '%';
-    $('testProgressTxt').textContent = `${done}/${list.length} dites · ${okCount} berhasil · terakhir: ${m.id} (${r.ms} ms${r.ok ? '' : ', gagal'})`;
+    $('testProgressTxt').textContent = `${done}/${list.length} dites · ${okCount} berhasil · terakhir: ${m.id} (${fmtDur(r.ms)}${r.ok ? '' : ', gagal'})`;
     renderModels();
   }
   $('testAllBtn').disabled = false;
@@ -740,7 +769,7 @@ function renderLeaderboard(){
   w.innerHTML = `<div class="card yellow" style="margin-top:18px"><h2>🏆 Leaderboard — respons tercepat</h2>
     <p class="hint">Dari tes terakhir (${ids.length} model). Diukur dari dashboard ini ke upstream lewat router.</p>
     <table><thead><tr><th>#</th><th>Model</th><th>Provider</th><th>Latensi</th><th>Status</th></tr></thead><tbody>${
-      rows.map((r,i) => `<tr><td><span class="badge" style="background:${medal[i]||'#fff'};font-size:13px">#${i+1}</span></td><td><code>${esc(r.id)}</code></td><td>${esc(r.owner)}</td><td><b>${r.ms} ms</b></td><td>${r.ok ? '<span class="badge on">OK</span>' : '<span class="badge off">gagal</span> <span class="hint">'+esc(r.error||'')+'</span>'}</td></tr>`).join('')
+      rows.map((r,i) => `<tr><td><span class="badge" style="background:${medal[i]||'#fff'};font-size:13px">#${i+1}</span></td><td><code>${esc(r.id)}</code></td><td>${esc(r.owner)}</td><td><b>${fmtDur(r.ms)}</b></td><td>${r.ok ? '<span class="badge on">OK</span>' : '<span class="badge off">gagal</span> <span class="hint">'+esc(r.error||'')+'</span>'}</td></tr>`).join('')
     }</tbody></table></div>`;
 }
 
@@ -762,6 +791,19 @@ function gotoPlayground(model){
   toast('Model ' + model + ' siap dites');
 }
 function setPgPrompt(t){ $('pgPrompt').value = t; $('pgPrompt').focus(); }
+let pgMode = 'quick';
+function pgBtnLabel(){ return pgMode === 'quick' ? '▶ Tes Cepat Sekarang' : '▶ Kirim & Lihat Jawaban'; }
+function setPgMode(mode){
+  pgMode = mode;
+  $('pgModeQuick').classList.toggle('sel', mode === 'quick');
+  $('pgModeChat').classList.toggle('sel', mode === 'chat');
+  $('pgSend').textContent = pgBtnLabel();
+  if(mode === 'quick'){ $('pgPrompt').value = 'Reply with exactly: OK'; }
+  else if($('pgPrompt').value.trim() === 'Reply with exactly: OK' || !$('pgPrompt').value.trim()){
+    $('pgPrompt').value = 'Halo! Ceritakan singkat tentang dirimu.';
+  }
+  $('pgPrompt').focus();
+}
 function flattenContent(c){
   if(typeof c === 'string') return c;
   if(Array.isArray(c)) return c.map(p => typeof p === 'string' ? p : (p.text || (Array.isArray(p.thinking) ? p.thinking.map(t=>t.text||'').join('') : '') || '')).join('');
@@ -781,7 +823,7 @@ async function runPlayground(){
   if(mt > 0) body.max_tokens = mt;
   const btn = $('pgSend'); btn.disabled = true; btn.textContent = 'Mengirim…';
   $('pgOutput').textContent = '';
-  $('pgStatus').textContent = 'Menghubungi ' + model + '…';
+  $('pgStatus').textContent = 'Menghubungi ' + model + '… tunggu sebentar ya';
   $('pgRaw').textContent = '';
   const t0 = performance.now();
   try{
@@ -805,7 +847,7 @@ async function runPlayground(){
         }
       }
       $('pgRaw').textContent = raw;
-      $('pgStatus').textContent = 'Selesai · ' + model;
+      $('pgStatus').textContent = 'Berhasil dijawab oleh ' + model + '.';
     } else {
       const j = await api('/api/test-chat', {method:'POST', body: JSON.stringify(body)});
       $('pgRaw').textContent = JSON.stringify(j, null, 1);
@@ -815,15 +857,15 @@ async function runPlayground(){
       if(msg.reasoning_content) text += '\n\n[reasoning] ' + msg.reasoning_content;
       $('pgOutput').textContent = text || '(balasan kosong)';
       const u = j.usage || {};
-      $('pgStatus').textContent = 'Selesai · ' + model + (u.prompt_tokens != null ? ' · ' + u.prompt_tokens + ' prompt / ' + u.completion_tokens + ' completion token' : '');
+      $('pgStatus').textContent = 'Berhasil dijawab oleh ' + model + (u.prompt_tokens != null ? ' · ' + u.prompt_tokens + ' token masuk, ' + u.completion_tokens + ' token jawaban' : '');
     }
-    $('pgLatency').textContent = '⏱ ' + ((performance.now()-t0)/1000).toFixed(1) + ' dtk';
+    $('pgLatency').textContent = fmtDur(Math.round(performance.now()-t0));
   }catch(e){
     $('pgOutput').textContent = '';
-    $('pgStatus').innerHTML = '<span style="color:var(--red);font-weight:800">Gagal:</span> ' + esc(e.message);
-    $('pgLatency').textContent = '⏱ ' + ((performance.now()-t0)/1000).toFixed(1) + ' dtk';
+    $('pgStatus').innerHTML = '<span style="color:var(--red);font-weight:800">Maaf, gagal:</span> ' + esc(humanError(e.message));
+    $('pgLatency').textContent = fmtDur(Math.round(performance.now()-t0));
   }
-  btn.disabled = false; btn.textContent = '▶ Jalankan test';
+  btn.disabled = false; btn.textContent = pgBtnLabel();
 }
 
 /* ---------- combos ---------- */
