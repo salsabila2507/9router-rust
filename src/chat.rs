@@ -659,8 +659,7 @@ async fn fetch_live_models(state: &AppState, provider_id: &str, base: &str, fmt:
     out
 }
 
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authenticate(&state, &headers) { return r; }
+pub async fn collect_models(state: &AppState) -> Vec<Value> {
     let mut data: Vec<Value> = vec![];
     let mut seen = std::collections::HashSet::new();
     let mut push = |id: String, owned: &str, seen: &mut std::collections::HashSet<String>, data: &mut Vec<Value>| {
@@ -672,7 +671,6 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
         let name = combo["name"].as_str().unwrap_or("").to_string();
         if !name.is_empty() { push(name, "combo", &mut seen, &mut data); }
     }
-    // provider registry yang punya koneksi aktif
     let conns = state.db.list_connections(None);
     let mut providers_with_conn: Vec<String> = vec![];
     for c in &conns { if c["isActive"].as_i64().unwrap_or(1) == 1 { providers_with_conn.push(c["provider"].as_str().unwrap_or("").to_string()); } }
@@ -682,18 +680,20 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
             let base = node["data"]["baseUrl"].as_str().unwrap_or("").to_string();
             let fmt = node["data"]["format"].as_str().map(|s| s.to_string()).unwrap_or_else(|| registry::detect_format(&base, pid));
             let key = state.db.active_connections(pid).first().map(|c| conn_key(c)).unwrap_or_default();
-            let live = fetch_live_models(&state, pid, &base, &fmt, &key).await;
+            let live = fetch_live_models(state, pid, &base, &fmt, &key).await;
             let from_node = node["data"]["models"].as_array().cloned().unwrap_or_default();
             let ids: Vec<String> = if !live.is_empty() { live } else { from_node.iter().filter_map(|m| m.as_str().or_else(|| m["id"].as_str()).map(|s| s.to_string())).collect() };
             for mid in ids { push(format!("{pid}/{mid}"), pid, &mut seen, &mut data); }
             continue;
         }
         if let Some(p) = registry::find_provider(pid) {
-            if p["passthrough"].as_bool().unwrap_or(false) {
+            // mistral-oauth: model live dari katalog akun tidak selalu memuat semua seed
+            // (mis. GLM vibe-free), jadi seed selalu ditampilkan; live fetch dilewati.
+            if p["passthrough"].as_bool().unwrap_or(false) && pid != crate::mistral::PROVIDER_ID {
                 let base = p["baseUrl"].as_str().unwrap_or("").to_string();
                 let fmt = registry::detect_format(&base, pid);
                 let key = state.db.active_connections(pid).first().map(|c| conn_key(c)).unwrap_or_default();
-                for mid in fetch_live_models(&state, pid, &base, &fmt, &key).await {
+                for mid in fetch_live_models(state, pid, &base, &fmt, &key).await {
                     push(format!("{pid}/{mid}"), pid, &mut seen, &mut data);
                 }
             }
@@ -702,15 +702,36 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
             }
         }
     }
-    // custom nodes tanpa koneksi pun tampilkan model dari data node-nya
     for node in state.db.list_nodes() {
         let pid = node["id"].as_str().unwrap_or("").to_string();
         if providers_with_conn.contains(&pid) { continue; }
+        // Custom node tanpa koneksi terpisah (apiKey inline di node): tetap ambil
+        // katalog live dari upstream-nya supaya modelnya terlihat di /v1/models.
+        let base = node["data"]["baseUrl"].as_str().unwrap_or("").to_string();
+        let fmt = node["data"]["format"].as_str().map(|s| s.to_string()).unwrap_or_else(|| registry::detect_format(&base, &pid));
+        let key = node["data"]["apiKey"].as_str().unwrap_or("").to_string();
+        let live = if base.is_empty() { vec![] } else { fetch_live_models(state, &pid, &base, &fmt, &key).await };
+        if !live.is_empty() {
+            for mid in live { push(format!("{pid}/{mid}"), &pid, &mut seen, &mut data); }
+            continue;
+        }
         for m in node["data"]["models"].as_array().cloned().unwrap_or_default() {
             if let Some(mid) = m.as_str().or_else(|| m["id"].as_str()) { push(format!("{pid}/{mid}"), &pid, &mut seen, &mut data); }
         }
     }
     let _ = SystemTime::now();
+    data
+}
+
+pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authenticate(&state, &headers) { return r; }
+    let data = collect_models(&state).await;
     (StatusCode::OK, Json(json!({"object":"list","data":data}))).into_response()
 }
 
+/// Jalankan chat dari dashboard (playground): tanpa API key klien,
+/// caller ditandai "dashboard-test". Injection per-key tidak berlaku di jalur ini.
+pub async fn run_test_chat(state: AppState, body: Value) -> Response {
+    let caller = Caller { key_id: "dashboard-test".into(), key_record: None };
+    handle_chat_inner(state, caller, body, "/api/test-chat").await
+}

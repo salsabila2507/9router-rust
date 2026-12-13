@@ -70,6 +70,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/settings", get(dashboard::get_settings).put(dashboard::put_settings))
         .route("/api/usage", get(dashboard::usage))
         .route("/api/test-connection", post(dashboard::test_connection))
+        .route("/api/models", get(dashboard::list_models_dashboard))
+        .route("/api/test-chat", post(dashboard::test_chat))
         .route("/oauth/mistral/callback", get(dashboard::mistral_callback))
         .route("/api/oauth/mistral/auth-url", get(dashboard::mistral_auth_url))
         .route("/api/oauth/mistral/exchange", post(dashboard::mistral_exchange_paste))

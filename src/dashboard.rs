@@ -465,3 +465,23 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
         Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
     }
 }
+
+
+/// GET /api/models — katalog model (auth dashboard), cermin /v1/models tanpa API key klien.
+pub async fn list_models_dashboard(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    let models = crate::chat::collect_models(&s).await;
+    (StatusCode::OK, Json(json!({"models": models}))).into_response()
+}
+
+/// POST /api/test-chat — playground: jalankan satu chat completion sebagai dashboard.
+pub async fn test_chat(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    if body["model"].as_str().unwrap_or("").is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "model wajib dipilih"}}))).into_response();
+    }
+    if body["messages"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "messages kosong"}}))).into_response();
+    }
+    crate::chat::run_test_chat(s, body).await
+}
