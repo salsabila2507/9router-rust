@@ -25,6 +25,7 @@ pub struct AppState {
     pub rr_counters: Arc<Mutex<HashMap<String, u64>>>,
     pub sticky_current: Arc<Mutex<HashMap<String, String>>>,
     pub combo_rr: Arc<Mutex<HashMap<String, (usize, usize)>>>,
+    pub combo_sticky: Arc<Mutex<crate::systemone::StickyStore>>,
     pub lb_errors: Arc<Mutex<HashMap<String, VecDeque<i64>>>>,
     pub pick_lock: Arc<Mutex<()>>,
     pub last_used_overlay: Arc<Mutex<HashMap<String, i64>>>,
@@ -56,6 +57,19 @@ pub struct Caller {
     pub key_id: String,
     pub key_record: Option<Value>,
     pub ip: Option<String>,
+    pub session_id: Option<String>,
+}
+
+pub fn extract_session_id(headers: &HeaderMap, body: &Value) -> Option<String> {
+    for h in ["x-session-id", "x-opencode-session", "x-client-session"] {
+        if let Some(v) = headers.get(h).and_then(|x| x.to_str().ok()) {
+            let v = v.trim();
+            if !v.is_empty() { return Some(v.to_string()); }
+        }
+    }
+    if let Some(s) = body["session_id"].as_str().filter(|s| !s.is_empty()) { return Some(s.to_string()); }
+    if let Some(s) = body["metadata"]["session_id"].as_str().filter(|s| !s.is_empty()) { return Some(s.to_string()); }
+    None
 }
 
 /// IP klien: header proxy (CF/XFF) hanya dipercaya bila peer adalah loopback
@@ -85,7 +99,7 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap, peer_ip: Option<Strin
         }
     }
     if !state.db.has_api_keys() {
-        return Ok(Caller { key_id: "noauth".into(), key_record: None, ip });
+        return Ok(Caller { key_id: "noauth".into(), key_record: None, ip, session_id: None });
     }
     let key = extract_key(headers).ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "Missing API key"))?;
     let rec = state.db.find_api_key(&key).ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "Invalid API key"))?;
@@ -98,7 +112,7 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap, peer_ip: Option<Strin
             return Err(err_json(StatusCode::UNAUTHORIZED, "API key expired"));
         }
     }
-    Ok(Caller { key_id: rec["id"].as_str().unwrap_or("").to_string(), key_record: Some(rec), ip })
+    Ok(Caller { key_id: rec["id"].as_str().unwrap_or("").to_string(), key_record: Some(rec), ip, session_id: None })
 }
 
 fn check_limits(state: &AppState, caller: &Caller) -> Result<(), Response> {
@@ -215,7 +229,7 @@ fn apply_one(req: &mut Value, inj: &mut Value) {
 }
 
 #[derive(Clone)]
-struct Target { provider: String, upstream_model: String }
+struct Target { provider: String, upstream_model: String, orig: String }
 
 fn rr_next(state: &AppState, key: &str) -> u64 {
     let mut map = state.rr_counters.lock().unwrap();
@@ -223,7 +237,29 @@ fn rr_next(state: &AppState, key: &str) -> u64 {
     let v = *e; *e += 1; v
 }
 
-fn resolve_targets(state: &AppState, model: &str) -> Result<(Vec<Target>, Option<Value>), String> {
+fn resolve_combo_strategy_pub(state: &AppState, combo_name: &str, combo: &Value, member_count: usize) -> String {
+    // resolveComboStrategy upstream: per-combo > global comboStrategy > auto-pair > fallback.
+    // (Kolom strategy legacy kami diperlakukan sebagai alias specific bila settings kosong.)
+    let settings = state.db.get_settings();
+    let specific = settings["comboStrategies"][combo_name]["fallbackStrategy"].as_str().filter(|s| !s.is_empty() && *s != "auto");
+    if let Some(s) = specific { return s.to_string(); }
+    if let Some(s) = settings["comboStrategy"].as_str().filter(|s| !s.is_empty() && *s != "auto") { return s.to_string(); }
+    if let Some(s) = combo["strategy"].as_str().filter(|s| !s.is_empty() && *s != "auto") { return s.to_string(); }
+    if member_count > 1 {
+        // "auto": pair (nama combo dengan injection model aktif) berotasi round-robin.
+        let has_pair = state.db.list_injections().iter().any(|i| {
+            i["enabled"].as_i64().unwrap_or(1) == 1 && i["targetType"] == "model" && i["target"] == combo_name
+        });
+        if has_pair { return "round-robin".to_string(); }
+    }
+    "fallback".to_string()
+}
+
+fn smart_debug(msg: &str) {
+    if std::env::var("SMART_DEBUG").is_ok() { eprintln!("[smart] {msg}"); }
+}
+
+async fn resolve_targets(state: &AppState, model: &str, req: &Value, caller: &Caller) -> Result<(Vec<Target>, Option<Value>), String> {
     let db = &state.db;
     if let Some(combo) = db.get_combo(model) {
         let members = combo["models"].as_array().cloned().unwrap_or_default();
@@ -236,14 +272,11 @@ fn resolve_targets(state: &AppState, model: &str) -> Result<(Vec<Target>, Option
             if !s.is_empty() { targets.push(parse_target(state, &s)); }
         }
         if targets.is_empty() { return Err(format!("Combo '{model}' has no usable models")); }
-        // Combo round-robin persis getRotatedModels(): state {index, consecutiveUseCount}
-        // per combo di memori; maju setelah comboStickyRoundRobinLimit (default 1) pemakaian.
-        let settings = state.db.get_settings();
-        let cfg = &settings["comboStrategies"][model];
-        let strategy = cfg["fallbackStrategy"].as_str().filter(|s| !s.is_empty())
-            .or_else(|| combo["strategy"].as_str())
-            .unwrap_or("fallback");
+        let strategy = resolve_combo_strategy_pub(state, model, &combo, targets.len());
         if strategy == "round-robin" && targets.len() > 1 {
+            // getRotatedModels: state {index, consecutiveUseCount} per combo,
+            // maju setelah comboStickyRoundRobinLimit (default 1) pemakaian.
+            let settings = state.db.get_settings();
             let sticky = settings["comboStickyRoundRobinLimit"].as_i64().filter(|v| *v > 0).unwrap_or(1) as usize;
             let current_idx = {
                 let mut map = state.combo_rr.lock().unwrap();
@@ -255,6 +288,89 @@ fn resolve_targets(state: &AppState, model: &str) -> Result<(Vec<Target>, Option
             };
             let rot = current_idx % targets.len();
             targets.rotate_left(rot);
+            return Ok((targets, Some(combo)));
+        }
+        if strategy == "smart" && targets.len() > 1 {
+            let settings = state.db.get_settings();
+            let cfg = settings["comboStrategies"][model].clone();
+            let policy = cfg["smartPolicy"].as_str().unwrap_or("smart").to_lowercase();
+            let session_sticky = cfg["sessionSticky"].as_bool().unwrap_or(true);
+            let is_per_turn = policy == "per-turn" || !session_sticky;
+            let is_strict = policy == "strict";
+            let mut threshold = 0.8f64;
+            if policy == "custom" {
+                if let Some(c) = cfg["confidenceThreshold"].as_f64().filter(|v| *v > 0.0) { threshold = c; }
+            } else if policy == "smart-switch-70" { threshold = 0.7; }
+            else if policy == "smart-switch-90" { threshold = 0.9; }
+            else if policy.starts_with("smart-switch") || policy == "smart" {
+                if let Some(c) = cfg["confidenceThreshold"].as_f64().filter(|v| *v > 0.0) { threshold = c; }
+            }
+            let router_model = cfg["routerModel"].as_str().unwrap_or("");
+            let member_strs: Vec<String> = targets.iter().map(|tg| tg.orig.clone()).collect();
+            let session_id = caller.session_id.clone().or_else(|| {
+                let f = crate::systemone::session_fallback(req);
+                if f.is_empty() { None } else { Some(f) }
+            });
+            let reorder_to = |ordered_strs: &[String], targets: &[Target]| -> Vec<Target> {
+                let mut out: Vec<Target> = vec![];
+                for s in ordered_strs {
+                    if let Some(tg) = targets.iter().find(|tg| &tg.orig == s) { out.push(tg.clone()); }
+                }
+                for tg in targets { if !out.iter().any(|o| o.orig == tg.orig) { out.push(tg.clone()); } }
+                out
+            };
+            let active_sticky = if !is_per_turn {
+                session_id.as_ref().and_then(|sid| {
+                    let mut store = state.combo_sticky.lock().unwrap();
+                    crate::systemone::get_sticky(&mut store, model, sid, &member_strs, crate::mistral::now_ms())
+                })
+            } else { None };
+            if let Some(sticky_model) = active_sticky.clone() {
+                if is_strict {
+                    let mut ordered = vec![sticky_model.clone()];
+                    ordered.extend(member_strs.iter().filter(|m| *m != &sticky_model).cloned());
+                    smart_debug(&format!("strict locked {model} -> {sticky_model}"));
+                    return Ok((reorder_to(&ordered, &targets), Some(combo)));
+                }
+                match crate::systemone::resolve_smart_choice(state, req, &member_strs, router_model).await {
+                    Some(res) if res.choice != sticky_model && member_strs.contains(&res.choice)
+                        && res.confidence.map(|c| c >= threshold).unwrap_or(false) => {
+                        smart_debug(&format!("switch {model}: {sticky_model} -> {} (conf {:?} >= {threshold})", res.choice, res.confidence));
+                        if let Some(sid) = &session_id {
+                            let mut store = state.combo_sticky.lock().unwrap();
+                            crate::systemone::set_sticky(&mut store, model, sid, &res.choice, crate::mistral::now_ms());
+                        }
+                        let ordered = crate::systemone::order_by_choice(&member_strs, &res);
+                        return Ok((reorder_to(&ordered, &targets), Some(combo)));
+                    }
+                    other => {
+                        smart_debug(&format!("retained {model} -> {sticky_model} (smart: {other:?})"));
+                        let mut ordered = vec![sticky_model.clone()];
+                        ordered.extend(member_strs.iter().filter(|m| *m != &sticky_model).cloned());
+                        return Ok((reorder_to(&ordered, &targets), Some(combo)));
+                    }
+                }
+            }
+            match crate::systemone::resolve_smart_choice(state, req, &member_strs, router_model).await {
+                Some(res) if member_strs.contains(&res.choice) => {
+                    let below = threshold > 0.0 && res.confidence.map(|c| c < threshold).unwrap_or(false);
+                    if below {
+                        smart_debug(&format!("{model}: confidence {:?} < {threshold}, fallback order", res.confidence));
+                    } else {
+                        smart_debug(&format!("{model}: chose {} (conf {:?})", res.choice, res.confidence));
+                        if !is_per_turn {
+                            if let Some(sid) = &session_id {
+                                let mut store = state.combo_sticky.lock().unwrap();
+                                crate::systemone::set_sticky(&mut store, model, sid, &res.choice, crate::mistral::now_ms());
+                            }
+                        }
+                        let ordered = crate::systemone::order_by_choice(&member_strs, &res);
+                        return Ok((reorder_to(&ordered, &targets), Some(combo)));
+                    }
+                }
+                other => smart_debug(&format!("{model}: no smart decision ({other:?}), fallback order")),
+            }
+            return Ok((targets, Some(combo)));
         }
         return Ok((targets, Some(combo)));
     }
@@ -264,7 +380,7 @@ fn resolve_targets(state: &AppState, model: &str) -> Result<(Vec<Target>, Option
 fn parse_target(state: &AppState, s: &str) -> Target {
     let db = &state.db;
     if let Some(idx) = s.find('/') {
-        return Target { provider: registry::canonical_provider(&s[..idx]), upstream_model: s[idx + 1..].to_string() };
+        return Target { provider: registry::canonical_provider(&s[..idx]), upstream_model: s[idx + 1..].to_string(), orig: s.to_string() };
     }
     // bare model: kandidat provider yang punya model ini; yang terhubung didahulukan,
     // lalu dipilih bergantian (round-robin antar-provider) bila ada >1 kandidat terhubung.
@@ -285,12 +401,12 @@ fn parse_target(state: &AppState, s: &str) -> Target {
         cands.first().cloned().unwrap_or_default()
     };
     if !connected.is_empty() {
-        return Target { provider: pick_from(&connected), upstream_model: s.to_string() };
+        return Target { provider: pick_from(&connected), upstream_model: s.to_string(), orig: s.to_string() };
     }
     if !any.is_empty() {
-        return Target { provider: pick_from(&any), upstream_model: s.to_string() };
+        return Target { provider: pick_from(&any), upstream_model: s.to_string(), orig: s.to_string() };
     }
-    Target { provider: String::new(), upstream_model: s.to_string() }
+    Target { provider: String::new(), upstream_model: s.to_string(), orig: s.to_string() }
 }
 
 struct Upstream {
@@ -654,7 +770,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         release_concurrent(&state, &caller);
         return err_json(StatusCode::BAD_REQUEST, "Missing 'model'");
     }
-    let (targets, combo) = match resolve_targets(&state, &requested) {
+    let (targets, combo) = match resolve_targets(&state, &requested, &req, &caller).await {
         Ok(v) => v,
         Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
     };
@@ -1097,7 +1213,8 @@ fn stream_response(
 }
 
 pub async fn chat_completions(State(state): State<AppState>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
-    let caller = match authenticate(&state, &headers, Some(peer.ip().to_string())) { Ok(c) => c, Err(r) => return r };
+    let mut caller = match authenticate(&state, &headers, Some(peer.ip().to_string())) { Ok(c) => c, Err(r) => return r };
+    caller.session_id = extract_session_id(&headers, &body);
     if let Err(r) = check_limits(&state, &caller) { return r; }
     if body["stream"].as_bool().unwrap_or(false) && body["stream_options"].is_null() && body["model"].as_str().map(|m| !m.contains("claude")).unwrap_or(true) {
         body["stream_options"] = json!({"include_usage": true});
@@ -1107,7 +1224,8 @@ pub async fn chat_completions(State(state): State<AppState>, axum::extract::Conn
 
 /// POST /v1/messages (format Claude masuk) -> internal OpenAI -> upstream -> format Claude keluar (non-stream)
 pub async fn claude_messages(State(state): State<AppState>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let caller = match authenticate(&state, &headers, Some(peer.ip().to_string())) { Ok(c) => c, Err(r) => return r };
+    let mut caller = match authenticate(&state, &headers, Some(peer.ip().to_string())) { Ok(c) => c, Err(r) => return r };
+    caller.session_id = extract_session_id(&headers, &body);
     if let Err(r) = check_limits(&state, &caller) { return r; }
     // Claude -> OpenAI internal
     let mut msgs: Vec<Value> = vec![];
@@ -1262,7 +1380,7 @@ pub async fn list_models(State(state): State<AppState>, axum::extract::ConnectIn
 /// Jalankan chat dari dashboard (playground): tanpa API key klien,
 /// caller ditandai "dashboard-test". Injection per-key tidak berlaku di jalur ini.
 pub async fn run_test_chat(state: AppState, body: Value) -> Response {
-    let caller = Caller { key_id: "dashboard-test".into(), key_record: None, ip: None };
+    let mut caller = Caller { key_id: "dashboard-test".into(), key_record: None, ip: None, session_id: body["session_id"].as_str().map(|s| s.to_string()) };
     handle_chat_inner(state, caller, body, "/api/test-chat").await
 }
 
@@ -1300,7 +1418,7 @@ async fn media_json_inner(state: AppState, caller: Caller, mut req: Value, suffi
         release_concurrent(&state, &caller);
         return err_json(StatusCode::BAD_REQUEST, "Missing 'model'");
     }
-    let (targets, _combo) = match resolve_targets(&state, &requested) {
+    let (targets, _combo) = match resolve_targets(&state, &requested, &req, &caller).await {
         Ok(v) => v,
         Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
     };
@@ -1417,7 +1535,7 @@ pub async fn audio_transcriptions(State(state): State<AppState>, headers: Header
         release_concurrent(&state, &caller);
         return err_json(StatusCode::BAD_REQUEST, "Missing 'model' or audio file");
     }
-    let (targets, _combo) = match resolve_targets(&state, &requested) {
+    let (targets, _combo) = match resolve_targets(&state, &requested, &json!({}), &caller).await {
         Ok(v) => v,
         Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
     };
@@ -1507,6 +1625,7 @@ mod tests {
             rr_counters: Arc::new(Mutex::new(HashMap::new())),
             sticky_current: Arc::new(Mutex::new(HashMap::new())),
             combo_rr: Arc::new(Mutex::new(HashMap::new())),
+            combo_sticky: Arc::new(Mutex::new(HashMap::new())),
             lb_errors: Arc::new(Mutex::new(HashMap::new())),
             pick_lock: Arc::new(Mutex::new(())),
             last_used_overlay: Arc::new(Mutex::new(HashMap::new())),
@@ -1514,22 +1633,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn combo_round_robin_rotates_members() {
+    fn test_caller() -> Caller {
+        Caller { key_id: "test".into(), key_record: None, ip: None, session_id: None }
+    }
+
+    #[tokio::test]
+    async fn combo_round_robin_rotates_members() {
         let st = test_state();
         st.db.upsert_combo(&json!({
             "name": "rrtest",
             "models": ["mistral-oauth/mistral-small-latest", "mistral-oauth/mistral-medium-latest", "mistral-oauth/codestral-latest"],
             "strategy": "round-robin"
         })).unwrap();
-        let firsts: Vec<String> = (0..4).map(|_| resolve_targets(&st, "rrtest").unwrap().0[0].upstream_model.clone()).collect();
+        let caller = test_caller();
+        let mut firsts = vec![];
+        for _ in 0..4 { firsts.push(resolve_targets(&st, "rrtest", &json!({}), &caller).await.unwrap().0[0].upstream_model.clone()); }
         assert_eq!(firsts, vec!["mistral-small-latest", "mistral-medium-latest", "codestral-latest", "mistral-small-latest"]);
         // combo biasa (sequential) urutannya tetap
         st.db.upsert_combo(&json!({
             "name": "seqtest",
             "models": ["mistral-oauth/mistral-small-latest", "mistral-oauth/mistral-medium-latest"]
         })).unwrap();
-        let f = resolve_targets(&st, "seqtest").unwrap().0[0].upstream_model.clone();
+        let f = resolve_targets(&st, "seqtest", &json!({}), &caller).await.unwrap().0[0].upstream_model.clone();
         assert_eq!(f, "mistral-small-latest");
     }
 
@@ -1553,8 +1678,8 @@ mod tests {
         assert_eq!(picks, vec!["conn-a", "conn-a", "conn-a", "conn-b", "conn-b"]);
     }
 
-    #[test]
-    fn combo_round_robin_sticky_two() {
+    #[tokio::test]
+    async fn combo_round_robin_sticky_two() {
         let st = test_state();
         st.db.put_settings(&json!({"comboStickyRoundRobinLimit": 2})).unwrap();
         st.db.upsert_combo(&json!({
@@ -1562,8 +1687,34 @@ mod tests {
             "models": ["mistral-oauth/mistral-small-latest", "mistral-oauth/mistral-medium-latest"],
             "strategy": "round-robin"
         })).unwrap();
-        let firsts: Vec<String> = (0..4).map(|_| resolve_targets(&st, "rrsticky").unwrap().0[0].upstream_model.clone()).collect();
+        let caller = test_caller();
+        let mut firsts = vec![];
+        for _ in 0..4 { firsts.push(resolve_targets(&st, "rrsticky", &json!({}), &caller).await.unwrap().0[0].upstream_model.clone()); }
         assert_eq!(firsts, vec!["mistral-small-latest", "mistral-small-latest", "mistral-medium-latest", "mistral-medium-latest"]);
+    }
+
+    #[tokio::test]
+    async fn combo_strategy_precedence() {
+        let st = test_state();
+        let caller = test_caller();
+        let combo = json!({"name": "x"});
+        // default fallback
+        assert_eq!(resolve_combo_strategy_pub(&st, "c1", &combo, 2), "fallback");
+        // global comboStrategy
+        st.db.put_settings(&json!({"comboStrategy": "round-robin"})).unwrap();
+        assert_eq!(resolve_combo_strategy_pub(&st, "c1", &combo, 2), "round-robin");
+        // specific menang atas global
+        st.db.put_settings(&json!({"comboStrategy": "round-robin", "comboStrategies": {"c1": {"fallbackStrategy": "smart"}}})).unwrap();
+        assert_eq!(resolve_combo_strategy_pub(&st, "c1", &combo, 2), "smart");
+        // "auto" spesifik jatuh ke global
+        st.db.put_settings(&json!({"comboStrategy": "round-robin", "comboStrategies": {"c1": {"fallbackStrategy": "auto"}}})).unwrap();
+        assert_eq!(resolve_combo_strategy_pub(&st, "c1", &combo, 2), "round-robin");
+        // auto-pair: injection model aktif untuk nama combo ini -> round-robin
+        let st2 = test_state();
+        st2.db.upsert_injection(&json!({"targetType": "model", "target": "pair1", "mode": "system", "position": "prepend", "content": "x", "enabled": 1})).unwrap();
+        assert_eq!(resolve_combo_strategy_pub(&st2, "pair1", &combo, 2), "round-robin");
+        assert_eq!(resolve_combo_strategy_pub(&st2, "other", &combo, 2), "fallback");
+        let _ = caller;
     }
 
     #[test]

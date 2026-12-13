@@ -412,6 +412,7 @@ pub async fn put_settings(State(s): State<AppState>, headers: HeaderMap, Json(bo
     let v = if body["settings"].is_object() { body["settings"].clone() } else { body };
     let _ = s.db.put_settings(&v);
     s.combo_rr.lock().unwrap().clear();
+    s.combo_sticky.lock().unwrap().clear();
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
 }
 

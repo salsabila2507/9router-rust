@@ -39,7 +39,8 @@ Target: paritas fitur penuh. Dokumen ini dicatat dari audit kode asli
 - [ ] Rotasi multi-pool per provider (random/round-robin/subset) + health-check massal + cleanup
 - [x] Strategi seleksi koneksi persis asli (`src/sse/services/auth.js`): `fallbackStrategy` global/per-provider (`settings.providerStrategies`), default **balanced**; round-robin sticky (`stickyRoundRobinLimit` default 3, `lastUsedAt`+`consecutiveUseCount` persisten per koneksi), sticky-random, least-busy (in-flight×10 + error 5m×4, tie LRU), balanced windowed-LRU (window 32, tier sehat dulu, probation suspect 1 jam), fill-first
 - [x] Strategi combo persis asli (`settings.comboStrategies[nama].fallbackStrategy` + `comboStickyRoundRobinLimit` default 1, state {index, consecutiveUseCount} per combo di-reset saat settings berubah): fallback & round-robin
-- [ ] Strategi combo `smart` (System One judge/router model), `fusion` (panel), `capacity` (urut kapasitas), auto-switch capability (vision/pdf/search float ke depan), member pins per koneksi, first-response grace
+- [x] Strategi combo `smart` persis asli: resolusi strategi (specific > global `comboStrategy` > auto-pair injection > fallback), System One router (default `oc/jev-1.13-free`, timeout 8s, fail-open), confidence threshold (policy smart/strict/per-turn/custom/smart-switch-70/90), sticky sesi 2 jam (maks 5000), orderModelsByChoice (probabilitas desc)
+- [ ] Strategi combo `fusion` (panel), `capacity` (urut kapasitas), auto-switch capability (vision/pdf/search float ke depan), member pins per koneksi, first-response grace
 - [ ] Anti-flaky guard penuh (retry lintas akun untuk body kosong/JSON terpotong di semua format) — saat ini versi ringan khusus OpenAI
 - [ ] RTK / Headroom token saver (kompresi tool_result)
 - [ ] MITM (`src/mitm`, alias cache), tunnel/cloud sync, pxpipe

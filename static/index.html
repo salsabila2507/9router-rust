@@ -374,7 +374,10 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <div class="formrow">
         <div class="field"><label>Nama combo</label><input id="cbName" placeholder="mis. utama"></div>
         <div class="field" style="flex:1"><label>Model (provider/model)</label><input id="cbModels" placeholder="jerouter/auto, mistral-oauth/mistral-small-latest" style="width:100%"></div>
-        <div class="field"><label>Strategi urutan</label><select id="cbStrategy"><option value="">Berurutan (failover)</option><option value="round-robin">Round-robin (bergantian)</option></select></div>
+        <div class="field"><label>Strategi urutan</label><select id="cbStrategy" onchange="cbStrategyChanged()"><option value="">Berurutan (fallback)</option><option value="round-robin">Round-robin (bergantian)</option><option value="smart">Smart (System One)</option></select></div>
+        <div class="field" id="cbSmartWrap" style="display:none;flex:1"><label>Judge model (router)</label><input id="cbJudge" placeholder="oc/jev-1.13-free" style="width:100%"></div>
+        <div class="field" id="cbSmartWrap2" style="display:none"><label>Threshold %</label><input id="cbThreshold" type="number" value="80" size="6"></div>
+        <div class="field" id="cbSmartWrap3" style="display:none"><label>Kebijakan</label><select id="cbPolicy"><option value="smart">Smart switch</option><option value="strict">Strict (kunci sesi)</option><option value="per-turn">Per-turn</option></select></div>
         <div class="field"><label>Context window</label><select id="cbCtxMode" onchange="cbCtxChanged()"><option value="">Min (default)</option><option value="max">Max</option><option value="custom">Custom</option></select></div>
         <div class="field" id="cbCtxWrap" style="display:none"><label>Token</label><input id="cbCtxVal" type="number" placeholder="200000" size="10"></div>
         <button onclick="addCombo()">Simpan combo</button>
@@ -1016,12 +1019,16 @@ async function runPlayground(){
 
 /* ---------- combos ---------- */
 function cbCtxChanged(){ $('cbCtxWrap').style.display = $('cbCtxMode').value === 'custom' ? 'flex' : 'none'; }
+function cbStrategyChanged(){
+  const smart = $('cbStrategy').value === 'smart';
+  for(const id of ['cbSmartWrap','cbSmartWrap2','cbSmartWrap3']) $(id).style.display = smart ? 'flex' : 'none';
+}
 function renderCombos(){
   const w = $('combosWrap');
   if(!S.combos.length){ w.className='empty'; w.textContent='Belum ada combo.'; return; }
   w.className='';
   w.innerHTML = `<table><thead><tr><th>Nama</th><th>Model (urutan fallback)</th><th>Context</th><th></th></tr></thead><tbody>${
-    S.combos.map(c => `<tr><td><b>${esc(c.name)}</b>${(S.settings?.comboStrategies?.[c.name]?.fallbackStrategy || c.strategy) === 'round-robin' ? ' <span class="badge">round-robin</span>' : ''}</td><td>${(Array.isArray(c.models)?c.models:[]).map(m=>`<span class="chip">${esc(typeof m==='string'?m:(m.model||m.id||''))}</span>`).join(' → ')}</td><td><span class="badge">${esc(c.contextWindowMode || 'min')}${c.contextWindow ? ' · '+c.contextWindow : ''}</span></td><td style="white-space:nowrap"><button class="small mint" onclick="gotoPlayground('${esc(c.name)}')">▶ Test</button> <button class="danger small" onclick="delItem('/api/combos/${esc(c.id)}','combo')">Hapus</button></td></tr>`).join('')
+    S.combos.map(c => `<tr><td><b>${esc(c.name)}</b>${(() => { const s = S.settings?.comboStrategies?.[c.name]?.fallbackStrategy || c.strategy; return s ? ' <span class="badge">' + esc(s) + '</span>' : ''; })()}</td><td>${(Array.isArray(c.models)?c.models:[]).map(m=>`<span class="chip">${esc(typeof m==='string'?m:(m.model||m.id||''))}</span>`).join(' → ')}</td><td><span class="badge">${esc(c.contextWindowMode || 'min')}${c.contextWindow ? ' · '+c.contextWindow : ''}</span></td><td style="white-space:nowrap"><button class="small mint" onclick="gotoPlayground('${esc(c.name)}')">▶ Test</button> <button class="danger small" onclick="delItem('/api/combos/${esc(c.id)}','combo')">Hapus</button></td></tr>`).join('')
   }</tbody></table>`;
 }
 async function addCombo(){
@@ -1037,7 +1044,15 @@ async function addCombo(){
     if(strat){
       const cur = (await api('/api/settings')).settings || {};
       const cs = {...(cur.comboStrategies || {})};
-      cs[body.name] = {...(cs[body.name] || {}), fallbackStrategy: strat};
+      const entry = {...(cs[body.name] || {}), fallbackStrategy: strat};
+      if(strat === 'smart'){
+        const judge = $('cbJudge').value.trim(); if(judge) entry.routerModel = judge;
+        const thr = parseInt($('cbThreshold').value, 10); if(thr > 0) entry.confidenceThreshold = thr / 100;
+        const pol = $('cbPolicy').value;
+        entry.smartPolicy = pol;
+        entry.sessionSticky = pol !== 'per-turn';
+      }
+      cs[body.name] = entry;
       cur.comboStrategies = cs;
       await api('/api/settings', {method:'PUT', body: JSON.stringify({settings: cur})});
       S.settings = cur;
