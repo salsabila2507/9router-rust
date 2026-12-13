@@ -236,7 +236,7 @@ pub async fn ensure_fresh(db: &Db, client: &reqwest::Client, conn: &Value, force
         return Err("claude: refreshToken kosong, perlu re-login".into());
     }
     let lock = {
-        let mut map = refresh_locks().lock().unwrap();
+        let mut map = refresh_locks().lock().unwrap_or_else(|e| e.into_inner());
         map.entry(rt.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
     };
     let _guard = lock.lock().await;

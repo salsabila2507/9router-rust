@@ -89,7 +89,7 @@ fn descending_hex(time_ms: i64, counter: u64) -> String {
 pub fn generate_session_id() -> String {
     let now = crate::mistral::now_ms();
     let counter = {
-        let mut last = SES_LAST_TS.lock().unwrap();
+        let mut last = SES_LAST_TS.lock().unwrap_or_else(|e| e.into_inner());
         if now != *last { *last = now; SES_COUNTER.store(0, Ordering::SeqCst); }
         SES_COUNTER.fetch_add(1, Ordering::SeqCst) + 1
     };
@@ -104,8 +104,10 @@ pub fn is_valid_session(s: &str) -> bool {
     // ^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$
     let Some(rest) = s.strip_prefix("ses_") else { return false };
     if rest.len() != 26 { return false; }
-    rest[..12].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        && rest[12..].chars().all(|c| c.is_ascii_alphanumeric())
+    let chars: Vec<char> = rest.chars().collect();
+    chars.len() == 26
+        && chars[..12].iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && chars[12..].iter().all(|c| c.is_ascii_alphanumeric())
 }
 
 pub fn translate_session_id(incoming: &str, _client_tool: &str) -> String {

@@ -66,12 +66,12 @@ fn parse_jwt_exp(jwt: &str) -> i64 {
 }
 
 pub fn reset_jwt_cache() {
-    *jwt_cache().lock().unwrap() = None;
+    *jwt_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub async fn ensure_jwt(client: &reqwest::Client) -> Result<String, String> {
     {
-        let cache = jwt_cache().lock().unwrap();
+        let cache = jwt_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((jwt, exp)) = cache.as_ref() {
             if crate::mistral::now_ms() < *exp - JWT_EXPIRY_BUFFER_MS {
                 return Ok(jwt.clone());
@@ -93,7 +93,7 @@ pub async fn ensure_jwt(client: &reqwest::Client) -> Result<String, String> {
         return Err("MiMo bootstrap returned no JWT".into());
     }
     let exp = parse_jwt_exp(&jwt);
-    *jwt_cache().lock().unwrap() = Some((jwt.clone(), exp));
+    *jwt_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some((jwt.clone(), exp));
     Ok(jwt)
 }
 

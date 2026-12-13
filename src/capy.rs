@@ -185,7 +185,7 @@ async fn execute_one(
     let stream_status = resp.status();
     if !stream_status.is_success() {
         let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("capy stream HTTP {}: {}", stream_status, &txt[..txt.len().min(300)]));
+        return Err(format!("capy stream HTTP {}: {}", stream_status, crate::mistral::trunc(&txt, 300)));
     }
     let chat_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let db = state.db.clone();
@@ -219,7 +219,7 @@ async fn execute_one(
         }
         fn release(st: &CapyS) {
             if st.has_record {
-                if let Some(r) = st.limiter.lock().unwrap().get_mut(&st.ck) {
+                if let Some(r) = st.limiter.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&st.ck) {
                     r.concurrent = (r.concurrent - 1).max(0);
                 }
             }

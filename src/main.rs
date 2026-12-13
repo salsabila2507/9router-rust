@@ -19,7 +19,6 @@ use axum::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tower_http::cors::CorsLayer;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -50,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         pick_lock: Arc::new(Mutex::new(())),
         last_used_overlay: Arc::new(Mutex::new(HashMap::new())),
         stamp_last: Arc::new(Mutex::new(0)),
+        login_attempts: Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
 
     // Listener callback OIDC loopback (port 8766): menerima redirect browser
@@ -155,11 +155,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/connections/{id}/mistral/refresh", post(dashboard::mistral_refresh_conn))
         // Dashboard statis
         .route("/", get(|| async { axum::response::Html(include_str!("../static/index.html")) }))
-        .layer(CorsLayer::permissive())
         .with_state(state);
 
     let addr = format!("0.0.0.0:{port}");
     eprintln!("9router-rust listening on http://{addr} (db: {db_path})");
+    if std::env::var("JWT_SECRET").is_err() {
+        eprintln!("WARNING: JWT_SECRET not set — dashboard tokens use a built-in default secret. Set JWT_SECRET before exposing!");
+    }
     if std::env::var("INITIAL_PASSWORD").is_err() {
         eprintln!("WARNING: INITIAL_PASSWORD not set, dashboard password defaults to '123456' — set it before exposing!");
     }

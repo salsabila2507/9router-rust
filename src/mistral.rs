@@ -294,9 +294,20 @@ pub fn transform_stream_chunk(chunk: &Value) -> Value {
     out
 }
 
+/// Potong string maks `max` byte tanpa memotong karakter UTF-8 di tengah.
+pub fn trunc(s: &str, max: usize) -> &str {
+    if s.len() <= max { return s; }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    &s[..end]
+}
+
 pub fn mask_token(t: &str) -> String {
-    if t.len() <= 8 { return "****".into(); }
-    format!("{}…{}", &t[..4], &t[t.len() - 4..])
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= 8 { return "****".into(); }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 pub fn is_expiring_soon(data: &Value, now: i64) -> bool {
@@ -640,7 +651,7 @@ fn refresh_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>
 }
 
 fn lock_for(refresh_token: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut m = refresh_locks().lock().unwrap();
+    let mut m = refresh_locks().lock().unwrap_or_else(|e| e.into_inner());
     m.entry(refresh_token.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
 }
 

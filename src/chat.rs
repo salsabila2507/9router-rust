@@ -32,6 +32,7 @@ pub struct AppState {
     pub pick_lock: Arc<Mutex<()>>,
     pub last_used_overlay: Arc<Mutex<HashMap<String, i64>>>,
     pub stamp_last: Arc<Mutex<i64>>,
+    pub login_attempts: Arc<Mutex<std::collections::HashMap<String, std::collections::VecDeque<i64>>>>,
 }
 
 #[derive(Default)]
@@ -122,7 +123,7 @@ fn check_limits(state: &AppState, caller: &Caller) -> Result<(), Response> {
     let limits = &rec["limits"];
     let quota = &rec["quota"];
     let now = Instant::now();
-    let mut map = state.limiter.lock().unwrap();
+    let mut map = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
     let st = map.entry(caller.key_id.clone()).or_default();
     while st.minute.front().map(|t| now.duration_since(*t) > Duration::from_secs(60)).unwrap_or(false) { st.minute.pop_front(); }
     while st.day.front().map(|t| now.duration_since(*t) > Duration::from_secs(86400)).unwrap_or(false) { st.day.pop_front(); }
@@ -154,7 +155,7 @@ fn check_limits(state: &AppState, caller: &Caller) -> Result<(), Response> {
 pub fn release_concurrent_pub(state: &AppState, caller: &Caller) { release_concurrent(state, caller) }
 fn release_concurrent(state: &AppState, caller: &Caller) {
     if caller.key_record.is_none() { return; }
-    if let Some(st) = state.limiter.lock().unwrap().get_mut(&caller.key_id) {
+    if let Some(st) = state.limiter.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&caller.key_id) {
         st.concurrent = (st.concurrent - 1).max(0);
     }
 }
@@ -235,7 +236,7 @@ fn apply_one(req: &mut Value, inj: &mut Value) {
 struct Target { provider: String, upstream_model: String, orig: String }
 
 fn rr_next(state: &AppState, key: &str) -> u64 {
-    let mut map = state.rr_counters.lock().unwrap();
+    let mut map = state.rr_counters.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.entry(key.to_string()).or_insert(0);
     let v = *e; *e += 1; v
 }
@@ -282,7 +283,7 @@ async fn resolve_targets(state: &AppState, model: &str, req: &Value, caller: &Ca
             let settings = state.db.get_settings();
             let sticky = settings["comboStickyRoundRobinLimit"].as_i64().filter(|v| *v > 0).unwrap_or(1) as usize;
             let current_idx = {
-                let mut map = state.combo_rr.lock().unwrap();
+                let mut map = state.combo_rr.lock().unwrap_or_else(|e| e.into_inner());
                 let e = map.entry(model.to_string()).or_insert((0, 0));
                 let cur = e.0 % targets.len();
                 let next_count = e.1 + 1;
@@ -324,7 +325,7 @@ async fn resolve_targets(state: &AppState, model: &str, req: &Value, caller: &Ca
             };
             let active_sticky = if !is_per_turn {
                 session_id.as_ref().and_then(|sid| {
-                    let mut store = state.combo_sticky.lock().unwrap();
+                    let mut store = state.combo_sticky.lock().unwrap_or_else(|e| e.into_inner());
                     crate::systemone::get_sticky(&mut store, model, sid, &member_strs, crate::mistral::now_ms())
                 })
             } else { None };
@@ -340,7 +341,7 @@ async fn resolve_targets(state: &AppState, model: &str, req: &Value, caller: &Ca
                         && res.confidence.map(|c| c >= threshold).unwrap_or(false) => {
                         smart_debug(&format!("switch {model}: {sticky_model} -> {} (conf {:?} >= {threshold})", res.choice, res.confidence));
                         if let Some(sid) = &session_id {
-                            let mut store = state.combo_sticky.lock().unwrap();
+                            let mut store = state.combo_sticky.lock().unwrap_or_else(|e| e.into_inner());
                             crate::systemone::set_sticky(&mut store, model, sid, &res.choice, crate::mistral::now_ms());
                         }
                         let ordered = crate::systemone::order_by_choice(&member_strs, &res);
@@ -363,7 +364,7 @@ async fn resolve_targets(state: &AppState, model: &str, req: &Value, caller: &Ca
                         smart_debug(&format!("{model}: chose {} (conf {:?})", res.choice, res.confidence));
                         if !is_per_turn {
                             if let Some(sid) = &session_id {
-                                let mut store = state.combo_sticky.lock().unwrap();
+                                let mut store = state.combo_sticky.lock().unwrap_or_else(|e| e.into_inner());
                                 crate::systemone::set_sticky(&mut store, model, sid, &res.choice, crate::mistral::now_ms());
                             }
                         }
@@ -474,8 +475,8 @@ fn build_request(state: &AppState, client: &reqwest::Client, up: &Upstream, prov
             url = crate::opencode::lane_url(&lane);
             let identity = format!("opencode:conn:{}", conn["id"].as_str().unwrap_or("noauth"));
             let session = {
-                let mut s1 = state.opencode_sessions.lock().unwrap();
-                let mut s2 = state.opencode_translated.lock().unwrap();
+                let mut s1 = state.opencode_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s2 = state.opencode_translated.lock().unwrap_or_else(|e| e.into_inner());
                 crate::opencode::resolve_session(&mut s1, &mut s2, &identity, session_hint)
             };
             match lane {
@@ -612,28 +613,28 @@ fn is_flaky_openai(v: &Value) -> bool {
     }
 }
 
-fn inflight_inc(state: &AppState, id: &str) { *state.inflight.lock().unwrap().entry(id.to_string()).or_insert(0) += 1; }
+fn inflight_inc(state: &AppState, id: &str) { *state.inflight.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_string()).or_insert(0) += 1; }
 fn inflight_dec(state: &AppState, id: &str) {
-    if let Some(v) = state.inflight.lock().unwrap().get_mut(id) { *v = (*v - 1).max(0); }
+    if let Some(v) = state.inflight.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) { *v = (*v - 1).max(0); }
 }
 fn health_fail(state: &AppState, id: &str) {
-    let mut map = state.conn_health.lock().unwrap();
+    let mut map = state.conn_health.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.entry(id.to_string()).or_insert((0, 0));
     e.0 += 1; e.1 = crate::mistral::now_ms();
     drop(map);
     // least-busy: catat error untuk skor (jendela 5 menit, maks 16)
     let now = crate::mistral::now_ms();
-    let mut errs = state.lb_errors.lock().unwrap();
+    let mut errs = state.lb_errors.lock().unwrap_or_else(|e| e.into_inner());
     let q = errs.entry(id.to_string()).or_default();
     while q.front().map(|x| now - *x > 300_000).unwrap_or(false) { q.pop_front(); }
     if q.len() >= 16 { q.pop_front(); }
     q.push_back(now);
     drop(errs);
     // sticky-random: kunci yang gagal dijatuhkan agar pick berikutnya re-roll
-    state.sticky_current.lock().unwrap().retain(|_, v| v != id);
+    state.sticky_current.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, v| v != id);
 }
 fn health_ok(state: &AppState, id: &str) {
-    if let Some(e) = state.conn_health.lock().unwrap().get_mut(id) { e.0 = 0; }
+    if let Some(e) = state.conn_health.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) { e.0 = 0; }
 }
 fn client_for_conn(state: &AppState, conn: &Value) -> reqwest::Client {
     let plain = crate::mistral::decrypt_data(&conn["data"]);
@@ -663,7 +664,7 @@ fn parse_iso_ms(s: &str) -> Option<i64> {
 fn conn_stamp(conn: &Value, state: &AppState) -> (Option<i64>, i64, i64) {
     // (lastUsedAt ms [overlay menang], consecutiveUseCount, priority)
     let id = conn["id"].as_str().unwrap_or("");
-    if let Some(v) = state.last_used_overlay.lock().unwrap().get(id) {
+    if let Some(v) = state.last_used_overlay.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
         let plain = crate::mistral::decrypt_data(&conn["data"]);
         return (Some(*v), plain["consecutiveUseCount"].as_i64().unwrap_or(0), conn["priority"].as_i64().unwrap_or(999));
     }
@@ -678,11 +679,11 @@ fn stamp_connection(state: &AppState, conn: &Value, count: i64) {
     // Stamp monoton naik per proses: dua pick dalam milidetik sama tetap
     // terurut benar (aslinya Date.now() bisa tie; overlay menjadikannya deterministik).
     let stamp_ms = {
-        let mut g = state.stamp_last.lock().unwrap();
+        let mut g = state.stamp_last.lock().unwrap_or_else(|e| e.into_inner());
         let v = crate::mistral::now_ms().max(*g + 1);
         *g = v; v
     };
-    state.last_used_overlay.lock().unwrap().insert(id.clone(), stamp_ms);
+    state.last_used_overlay.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), stamp_ms);
     if let Some(mut stored) = state.db.get_connection(&id) {
         let mut plain = crate::mistral::decrypt_data(&stored["data"]);
         let iso = chrono::DateTime::from_timestamp_millis(stamp_ms)
@@ -707,7 +708,7 @@ fn lru_key(conn: &Value, state: &AppState) -> i64 {
 
 fn is_suspect(state: &AppState, conn_id: &str, now: i64) -> bool {
     // connectionHealthTier: gagal & belum lewat probation 1 jam -> tier 1 (suspect)
-    match state.conn_health.lock().unwrap().get(conn_id) {
+    match state.conn_health.lock().unwrap_or_else(|e| e.into_inner()).get(conn_id) {
         Some((fails, last)) => *fails > 0 && now - *last < 3_600_000,
         None => false,
     }
@@ -716,7 +717,7 @@ fn is_suspect(state: &AppState, conn_id: &str, now: i64) -> bool {
 fn rand_below(state: &AppState, n: usize) -> usize {
     if n <= 1 { return 0; }
     let c = {
-        let mut map = state.rr_counters.lock().unwrap();
+        let mut map = state.rr_counters.lock().unwrap_or_else(|e| e.into_inner());
         let e = map.entry("rand".to_string()).or_insert(0);
         let v = *e; *e = e.wrapping_add(1); v
     };
@@ -738,7 +739,7 @@ fn order_connections(state: &AppState, provider_id: &str, route_model: &str, mut
         .unwrap_or("balanced").to_string();
     // mutex khusus hanya untuk strategi yang mengubah sticky state (rr/sticky-random), seperti aslinya
     let _pick_guard = if strategy == "round-robin" || strategy == "sticky-random" {
-        Some(state.pick_lock.lock().unwrap())
+        Some(state.pick_lock.lock().unwrap_or_else(|e| e.into_inner()))
     } else { None };
     let now = crate::mistral::now_ms();
 
@@ -787,12 +788,12 @@ fn order_connections(state: &AppState, provider_id: &str, route_model: &str, mut
 
     if strategy == "sticky-random" {
         let route = format!("{provider_id}:{route_model}");
-        let sticky_id = state.sticky_current.lock().unwrap().get(&route).cloned();
+        let sticky_id = state.sticky_current.lock().unwrap_or_else(|e| e.into_inner()).get(&route).cloned();
         let primary = sticky_id.as_ref()
             .and_then(|sid| conns.iter().find(|c| c["id"].as_str() == Some(sid.as_str())).cloned())
             .unwrap_or_else(|| conns[rand_below(state, conns.len())].clone());
         let fresh = sticky_id.as_ref().map(|sid| sid != primary["id"].as_str().unwrap_or("")).unwrap_or(true);
-        state.sticky_current.lock().unwrap().insert(route, primary["id"].as_str().unwrap_or("").to_string());
+        state.sticky_current.lock().unwrap_or_else(|e| e.into_inner()).insert(route, primary["id"].as_str().unwrap_or("").to_string());
         let (_, cnt, _) = conn_stamp(&primary, state);
         stamp_connection(state, &primary, if fresh { 1 } else { cnt + 1 });
         let mut out = vec![primary.clone()];
@@ -806,9 +807,9 @@ fn order_connections(state: &AppState, provider_id: &str, route_model: &str, mut
         let tier = if clean.is_empty() { conns.clone() } else { clean };
         let score = |c: &Value| -> i64 {
             let id = c["id"].as_str().unwrap_or("");
-            let inflight = state.inflight.lock().unwrap().get(id).copied().unwrap_or(0);
+            let inflight = state.inflight.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or(0);
             let errs = {
-                let mut map = state.lb_errors.lock().unwrap();
+                let mut map = state.lb_errors.lock().unwrap_or_else(|e| e.into_inner());
                 let q = map.entry(id.to_string()).or_default();
                 while q.front().map(|x| now - *x > 300_000).unwrap_or(false) { q.pop_front(); }
                 q.len() as i64
@@ -884,7 +885,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             let window = Duration::from_secs(settings["perModelRateWindowSecs"].as_u64().filter(|v| *v >= 1).unwrap_or(60));
             let bucket = format!("{}|{}|{}", caller.key_id, target.provider, target.upstream_model);
             let now = Instant::now();
-            let mut map = state.model_rate.lock().unwrap();
+            let mut map = state.model_rate.lock().unwrap_or_else(|e| e.into_inner());
             let q = map.entry(bucket).or_default();
             while q.front().map(|x| now.duration_since(*x) > window).unwrap_or(false) { q.pop_front(); }
             if q.len() as i64 >= limit {
@@ -1024,12 +1025,12 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                             continue 'attempt_loop;
                         }
-                        last_err = format!("{} returned HTTP 429: {}", target.provider, &txt429[..txt429.len().min(300)]);
+                        last_err = format!("{} returned HTTP 429: {}", target.provider, crate::mistral::trunc(&txt429, 300));
                         attempts.push(last_err.clone());
                         break 'attempt_loop;
                     }
                     let txt = resp.text().await.unwrap_or_default();
-                    last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
+                    last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), crate::mistral::trunc(&txt, 300));
                     attempts.push(last_err.clone());
                     break 'attempt_loop;
                 }
@@ -1190,7 +1191,7 @@ fn stream_response(
         if !st.released {
             st.released = true;
             if st.has_record {
-                if let Some(r) = st.limiter.lock().unwrap().get_mut(&st.caller_key) {
+                if let Some(r) = st.limiter.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&st.caller_key) {
                     r.concurrent = (r.concurrent - 1).max(0);
                 }
             }
@@ -1444,7 +1445,7 @@ pub async fn claude_messages(State(state): State<AppState>, axum::extract::Conne
 
 async fn fetch_live_models(state: &AppState, provider_id: &str, base: &str, fmt: &str, key: &str) -> Vec<String> {
     let url = registry::models_url(base, fmt);
-    if let Some((t, v)) = state.model_cache.lock().unwrap().get(&url).cloned() {
+    if let Some((t, v)) = state.model_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&url).cloned() {
         if t.elapsed() < Duration::from_secs(60) { return v; }
     }
     let mut rb = state.client.get(&url);
@@ -1459,7 +1460,7 @@ async fn fetch_live_models(state: &AppState, provider_id: &str, base: &str, fmt:
         }
         _ => vec![],
     };
-    state.model_cache.lock().unwrap().insert(url, (Instant::now(), out.clone()));
+    state.model_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(url, (Instant::now(), out.clone()));
     let _ = provider_id;
     out
 }
@@ -1501,7 +1502,7 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
             if pid == "opencode" {
                 // Free lane: katalog live dari inference models (hanya type chat), cache 60s
                 let murl = "https://opencode.ai/inference/v1/models";
-                let cached = state.model_cache.lock().unwrap().get(murl).cloned();
+                let cached = state.model_cache.lock().unwrap_or_else(|e| e.into_inner()).get(murl).cloned();
                 let ids: Vec<String> = if let Some((at, v)) = cached.filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60)) {
                     v
                 } else {
@@ -1520,7 +1521,7 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
                             }
                         }
                     }
-                    state.model_cache.lock().unwrap().insert(murl.to_string(), (std::time::Instant::now(), out.clone()));
+                    state.model_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(murl.to_string(), (std::time::Instant::now(), out.clone()));
                     out
                 };
                 for mid in ids { push(format!("opencode/{mid}"), pid, &mut seen, &mut data); }
@@ -1671,7 +1672,7 @@ async fn media_json_inner(state: AppState, caller: Caller, mut req: Value, suffi
             let status = resp.status();
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
+                last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), crate::mistral::trunc(&txt, 300));
                 attempts.push(last_err.clone());
                 continue;
             }
@@ -1729,6 +1730,10 @@ pub async fn audio_transcriptions(State(state): State<AppState>, headers: Header
         if let Some(fname) = field.file_name().map(|s| s.to_string()) {
             let ct = field.content_type().map(|s| s.to_string()).unwrap_or_else(|| "application/octet-stream".into());
             let bytes = field.bytes().await.unwrap_or_default().to_vec();
+            if bytes.len() > 25 * 1024 * 1024 {
+                release_concurrent(&state, &caller);
+                return err_json(StatusCode::PAYLOAD_TOO_LARGE, "File audio melebihi 25MB");
+            }
             fields.push(MpField { name, text: None, file: Some((bytes, fname, ct)) });
         } else {
             let text = field.text().await.unwrap_or_default();
@@ -1794,7 +1799,7 @@ pub async fn audio_transcriptions(State(state): State<AppState>, headers: Header
             let status = resp.status();
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
+                last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), crate::mistral::trunc(&txt, 300));
                 attempts.push(last_err.clone());
                 continue;
             }
@@ -1838,6 +1843,7 @@ mod tests {
             pick_lock: Arc::new(Mutex::new(())),
             last_used_overlay: Arc::new(Mutex::new(HashMap::new())),
             stamp_last: Arc::new(Mutex::new(0)),
+            login_attempts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

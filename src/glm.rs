@@ -64,7 +64,7 @@ async fn fetch_business_json(client: &reqwest::Client, url: &str, bearer: Option
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Z.ai {label} request failed (HTTP {status}): {}", &text[..text.len().min(200)]));
+        return Err(format!("Z.ai {label} request failed (HTTP {status}): {}", crate::mistral::trunc(&text, 200)));
     }
     let payload: Value = serde_json::from_str(&text).map_err(|_| format!("Z.ai {label} response is not valid JSON"))?;
     if !is_success_code(&payload["code"]) || payload["success"].as_bool() == Some(false) {

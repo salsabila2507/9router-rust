@@ -51,15 +51,38 @@ fn deny() -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized: login dulu"}))).into_response()
 }
 
-pub async fn login(Json(body): Json<Value>) -> Response {
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    // perbandingan konstan-waktu sederhana (termasuk perbedaan panjang)
+    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub async fn login(State(s): State<AppState>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let pw = body["password"].as_str().unwrap_or("");
     let expected = std::env::var("INITIAL_PASSWORD").unwrap_or_else(|_| "123456".into());
-    let mut mac = H::new_from_slice(secret().as_bytes()).unwrap();
-    mac.update(b"verify"); let _ = mac;
-    // perbandingan wajar (bukan constant-time penuh, cukup untuk dashboard lokal)
-    if pw == expected && !pw.is_empty() {
+    let ip = crate::chat::client_ip(&headers, Some(peer.ip().to_string())).unwrap_or_else(|| "unknown".into());
+    let now = crate::mistral::now_ms();
+    const WINDOW_MS: i64 = 300_000;
+    const MAX_FAILS: usize = 20;
+    {
+        let mut map = s.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let q = map.entry(ip.clone()).or_default();
+        while q.front().map(|x| now - *x > WINDOW_MS).unwrap_or(false) { q.pop_front(); }
+        if q.len() >= MAX_FAILS {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "Terlalu banyak percobaan login — coba lagi dalam beberapa menit"}))).into_response();
+        }
+    }
+    if ct_eq(pw.as_bytes(), expected.as_bytes()) && !pw.is_empty() {
+        s.login_attempts.lock().unwrap_or_else(|e| e.into_inner()).remove(&ip);
         (StatusCode::OK, Json(json!({"token": make_token()}))).into_response()
     } else {
+        s.login_attempts.lock().unwrap_or_else(|e| e.into_inner()).entry(ip).or_default().push_back(now);
         (StatusCode::UNAUTHORIZED, Json(json!({"error": "password salah"}))).into_response()
     }
 }
@@ -122,7 +145,7 @@ async fn create_mistral_connection(s: &AppState, tokens: crate::mistral::Tokens,
 }
 
 async fn exchange_and_connect(s: &AppState, code: &str, state: &str, name: Option<String>) -> Result<Value, String> {
-    let session = s.pkce_sessions.lock().unwrap().remove(state)
+    let session = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(state)
         .ok_or_else(|| "state PKCE tidak dikenal / sudah dipakai / kedaluwarsa — klik Connect lagi".to_string())?;
     if crate::mistral::now_ms() - session.created_ms > 10 * 60 * 1000 {
         return Err("sesi PKCE kedaluwarsa (10 menit) — klik Connect lagi".into());
@@ -153,7 +176,7 @@ pub async fn mistral_auth_url(State(s): State<AppState>, headers: HeaderMap) -> 
     let state = uuid::Uuid::new_v4().simple().to_string();
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     {
-        let mut map = s.pkce_sessions.lock().unwrap();
+        let mut map = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::mistral::now_ms();
         map.retain(|_, v| now - v.created_ms <= 10 * 60 * 1000);
         map.insert(state.clone(), crate::mistral::PkceSession { verifier: verifier.clone(), nonce: nonce.clone(), created_ms: now });
@@ -204,7 +227,7 @@ pub async fn mistral_exchange_paste(State(s): State<AppState>, headers: HeaderMa
         return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"code kosong (tempel URL callback penuh)"}))).into_response();
     }
     if state.is_empty() {
-        let sessions = s.pkce_sessions.lock().unwrap();
+        let sessions = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         if sessions.len() == 1 {
             state = sessions.keys().next().cloned().unwrap_or_default();
         } else {
@@ -411,8 +434,8 @@ pub async fn put_settings(State(s): State<AppState>, headers: HeaderMap, Json(bo
     if !authed(&headers) { return deny(); }
     let v = if body["settings"].is_object() { body["settings"].clone() } else { body };
     let _ = s.db.put_settings(&v);
-    s.combo_rr.lock().unwrap().clear();
-    s.combo_sticky.lock().unwrap().clear();
+    s.combo_rr.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    s.combo_sticky.lock().unwrap_or_else(|e| e.into_inner()).clear();
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
 }
 
@@ -449,7 +472,7 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Ok(r) => {
                 let st = r.status().as_u16();
                 let txt = r.text().await.unwrap_or_default();
-                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": crate::mistral::trunc(&txt, 1000).to_string()}))).into_response()
             }
             Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
         };
@@ -475,7 +498,7 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Ok(r) => {
                 let st = r.status().as_u16();
                 let txt = r.text().await.unwrap_or_default();
-                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": crate::mistral::trunc(&txt, 1000).to_string()}))).into_response()
             }
             Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
         };
@@ -505,7 +528,7 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Ok(r) => {
                 let st = r.status().as_u16();
                 let txt = r.text().await.unwrap_or_default();
-                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": crate::mistral::trunc(&txt, 1000).to_string()}))).into_response()
             }
             Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
         };
@@ -530,7 +553,7 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
             Ok(r) => {
                 let st = r.status().as_u16();
                 let txt = r.text().await.unwrap_or_default();
-                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+                (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": crate::mistral::trunc(&txt, 1000).to_string()}))).into_response()
             }
             Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
         };
@@ -558,7 +581,7 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
         Ok(r) => {
             let st = r.status().as_u16();
             let txt = r.text().await.unwrap_or_default();
-            (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": txt[..txt.len().min(1000)].to_string()}))).into_response()
+            (StatusCode::OK, Json(json!({"ok": st < 400, "status": st, "body": crate::mistral::trunc(&txt, 1000).to_string()}))).into_response()
         }
         Err(e) => (StatusCode::OK, Json(json!({"ok":false,"error":e.to_string()}))).into_response(),
     }
@@ -754,7 +777,7 @@ async fn create_codex_connection(s: &AppState, tokens: crate::codex::Tokens, nam
 }
 
 async fn exchange_and_connect_codex(s: &AppState, code: &str, state: &str, name: Option<String>) -> Result<Value, String> {
-    let session = s.pkce_sessions.lock().unwrap().remove(state)
+    let session = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(state)
         .ok_or_else(|| "state PKCE tidak dikenal / sudah dipakai / kedaluwarsa — klik Connect lagi".to_string())?;
     if crate::mistral::now_ms() - session.created_ms > 10 * 60 * 1000 {
         return Err("sesi PKCE kedaluwarsa (10 menit) — klik Connect lagi".into());
@@ -769,7 +792,7 @@ pub async fn codex_auth_url(State(s): State<AppState>, headers: HeaderMap) -> Re
     let verifier = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     let state = uuid::Uuid::new_v4().simple().to_string();
     {
-        let mut map = s.pkce_sessions.lock().unwrap();
+        let mut map = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::mistral::now_ms();
         map.retain(|_, v| now - v.created_ms <= 10 * 60 * 1000);
         map.insert(state.clone(), crate::mistral::PkceSession { verifier: verifier.clone(), nonce: state.clone(), created_ms: now });
@@ -819,7 +842,7 @@ pub async fn codex_exchange_paste(State(s): State<AppState>, headers: HeaderMap,
         return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"code kosong (tempel URL callback penuh)"}))).into_response();
     }
     if state.is_empty() {
-        let sessions = s.pkce_sessions.lock().unwrap();
+        let sessions = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         if sessions.len() == 1 {
             state = sessions.keys().next().cloned().unwrap_or_default();
         } else {
@@ -880,7 +903,7 @@ async fn create_anthropic_connection(s: &AppState, tokens: crate::anthropic::Tok
 }
 
 async fn exchange_and_connect_anthropic(s: &AppState, code: &str, state: &str, name: Option<String>) -> Result<Value, String> {
-    let session = s.pkce_sessions.lock().unwrap().remove(state)
+    let session = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(state)
         .ok_or_else(|| "state PKCE tidak dikenal / sudah dipakai / kedaluwarsa — klik Connect lagi".to_string())?;
     if crate::mistral::now_ms() - session.created_ms > 10 * 60 * 1000 {
         return Err("sesi PKCE kedaluwarsa (10 menit) — klik Connect lagi".into());
@@ -895,7 +918,7 @@ pub async fn anthropic_auth_url(State(s): State<AppState>, headers: HeaderMap) -
     let verifier = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     let state = uuid::Uuid::new_v4().simple().to_string();
     {
-        let mut map = s.pkce_sessions.lock().unwrap();
+        let mut map = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::mistral::now_ms();
         map.retain(|_, v| now - v.created_ms <= 10 * 60 * 1000);
         map.insert(state.clone(), crate::mistral::PkceSession { verifier: verifier.clone(), nonce: state.clone(), created_ms: now });
@@ -945,7 +968,7 @@ pub async fn anthropic_exchange_paste(State(s): State<AppState>, headers: Header
         return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"code kosong (tempel URL callback penuh)"}))).into_response();
     }
     if state.is_empty() {
-        let sessions = s.pkce_sessions.lock().unwrap();
+        let sessions = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         if sessions.len() == 1 {
             state = sessions.keys().next().cloned().unwrap_or_default();
         } else {
@@ -993,7 +1016,7 @@ pub async fn glm_device_code(State(s): State<AppState>, headers: HeaderMap) -> R
     let init_status = resp.status();
     if !init_status.is_success() {
         let txt = resp.text().await.unwrap_or_default();
-        return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("ZCode init HTTP {}: {}", init_status, &txt[..txt.len().min(200)])}))).into_response();
+        return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("ZCode init HTTP {}: {}", init_status, crate::mistral::trunc(&txt, 200))}))).into_response();
     }
     let payload: Value = match resp.json().await { Ok(v) => v, Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":"ZCode init bad JSON"}))).into_response() };
     let data = &payload["data"];
@@ -1003,7 +1026,7 @@ pub async fn glm_device_code(State(s): State<AppState>, headers: HeaderMap) -> R
         return (StatusCode::BAD_GATEWAY, Json(json!({"error": payload["msg"].as_str().unwrap_or("ZCode init returned no data")}))).into_response();
     }
     {
-        let mut map = s.pkce_sessions.lock().unwrap();
+        let mut map = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::mistral::now_ms();
         map.retain(|_, v| now - v.created_ms <= 10 * 60 * 1000);
         map.insert(flow_id.clone(), crate::mistral::PkceSession { verifier: poll_token, nonce: "zai".to_string(), created_ms: now });
@@ -1027,7 +1050,7 @@ pub async fn glm_poll(State(s): State<AppState>, headers: HeaderMap, Json(body):
         return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"deviceCode wajib"}))).into_response();
     }
     let poll_token = {
-        let map = s.pkce_sessions.lock().unwrap();
+        let map = s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&device_code).map(|sess| sess.verifier.clone())
     };
     let poll_token = match poll_token {
@@ -1039,11 +1062,11 @@ pub async fn glm_poll(State(s): State<AppState>, headers: HeaderMap, Json(body):
             (StatusCode::ACCEPTED, Json(json!({"status":"pending"}))).into_response()
         }
         crate::glm::PollOutcome::Fatal(e) => {
-            s.pkce_sessions.lock().unwrap().remove(&device_code);
+            s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&device_code);
             (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response()
         }
         crate::glm::PollOutcome::Partial { zai_token, jwt_token, business_token, zai_refresh, user, error } => {
-            s.pkce_sessions.lock().unwrap().remove(&device_code);
+            s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&device_code);
             // Mint gagal: simpan koneksi parsial berisi token mentah agar bisa
             // diselesaikan (remint) tanpa authorize ulang.
             let (mut data_plain, email) = crate::glm::map_tokens(&zai_token, &jwt_token, &business_token, &zai_refresh, &user);
@@ -1067,7 +1090,7 @@ pub async fn glm_poll(State(s): State<AppState>, headers: HeaderMap, Json(body):
             }
         }
         crate::glm::PollOutcome::Ready { plan_key, pat_expires_at, pat_api_key_id, pat_org, pat_proj, business_token, jwt_token, zai_refresh, zai_token, user } => {
-            s.pkce_sessions.lock().unwrap().remove(&device_code);
+            s.pkce_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&device_code);
             let (mut data_plain, email) = crate::glm::map_tokens(&plan_key, &jwt_token, &business_token, &zai_refresh, &user);
             data_plain["providerSpecificData"]["zaiAccessToken"] = json!(zai_token);
             if let Some(exp) = pat_expires_at { data_plain["expiresAt"] = json!(exp); }

@@ -314,7 +314,7 @@ pub async fn execute(
             let ct = ((total_text.len() as f64) / 4.0).ceil() as i64;
             db.log_usage_full(PROVIDER_ID, &model_req, "noauth", &caller_key, &endpoint_s, pt, ct, status, &req_id, (crate::mistral::now_ms() - started_ms).max(0), &caller_ip);
             if has_record {
-                if let Some(r) = limiter.lock().unwrap().get_mut(&caller_key) {
+                if let Some(r) = limiter.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&caller_key) {
                     r.concurrent = (r.concurrent - 1).max(0);
                 }
             }
@@ -329,6 +329,10 @@ pub async fn execute(
             if !at.is_empty() { cmd.arg("--agent-type").arg(at); }
         }
         cmd.env("DEVIN_PERMISSION_MODE", std::env::var("DEVIN_PERMISSION_MODE").unwrap_or_else(|_| "bypass".into()));
+        // Jangan wariskan secret server ke subprocess agent
+        for k in ["JWT_SECRET", "INITIAL_PASSWORD", "PRO_CREDENTIAL_KEY", "CREDENTIAL_KEY", "DASHBOARD_NO_AUTH", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG"] {
+            cmd.env_remove(k);
+        }
         if let Some(d) = &mcp_config_dir {
             cmd.env("XDG_CONFIG_HOME", d);
         }
