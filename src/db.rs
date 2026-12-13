@@ -18,6 +18,7 @@ impl Db {
         )?;
         let db = Db(Mutex::new(conn));
         db.migrate()?;
+        db.encrypt_legacy_secrets();
         Ok(db)
     }
 
@@ -35,11 +36,13 @@ impl Db {
              CREATE TABLE IF NOT EXISTS usageHistory(id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT, endpoint TEXT, promptTokens INTEGER DEFAULT 0, completionTokens INTEGER DEFAULT 0, cost REAL DEFAULT 0, status TEXT, tokens TEXT, meta TEXT, requestId TEXT);
              CREATE TABLE IF NOT EXISTS promptInjections(id TEXT PRIMARY KEY, targetType TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'prepend', position TEXT NOT NULL DEFAULT 'prepend', content TEXT NOT NULL DEFAULT '', turns TEXT, enabled INTEGER DEFAULT 1, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS modelOverrides(model TEXT PRIMARY KEY, data TEXT NOT NULL, updatedAt TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS proxyPools(id TEXT PRIMARY KEY, name TEXT, url TEXT NOT NULL, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_pc_provider ON providerConnections(provider,isActive);
              CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC);",
         )?;
         // migrasi aditif: kolom latensi usage (abaikan bila sudah ada)
         let _ = c.execute("ALTER TABLE usageHistory ADD COLUMN latencyMs INTEGER DEFAULT 0", []);
+        let _ = c.execute("ALTER TABLE usageHistory ADD COLUMN ip TEXT", []);
         Ok(())
     }
 
@@ -227,9 +230,71 @@ impl Db {
         self.log_usage_latency(provider, model, conn, api_key, endpoint, pt, ct, status, req_id, 0);
     }
     pub fn log_usage_latency(&self, provider: &str, model: &str, conn: &str, api_key: &str, endpoint: &str, pt: i64, ct: i64, status: &str, req_id: &str, latency_ms: i64) {
+        self.log_usage_full(provider, model, conn, api_key, endpoint, pt, ct, status, req_id, latency_ms, "");
+    }
+    pub fn log_usage_full(&self, provider: &str, model: &str, conn: &str, api_key: &str, endpoint: &str, pt: i64, ct: i64, status: &str, req_id: &str, latency_ms: i64, ip: &str) {
         let _ = self.0.lock().unwrap().execute(
-            "INSERT INTO usageHistory(timestamp,provider,model,connectionId,apiKey,endpoint,promptTokens,completionTokens,status,requestId,latencyMs) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![now_iso(), provider, model, conn, api_key, endpoint, pt, ct, status, req_id, latency_ms.max(0)]);
+            "INSERT INTO usageHistory(timestamp,provider,model,connectionId,apiKey,endpoint,promptTokens,completionTokens,status,requestId,latencyMs,ip) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![now_iso(), provider, model, conn, api_key, endpoint, pt, ct, status, req_id, latency_ms.max(0), if ip.is_empty() { None } else { Some(ip) }]);
+    }
+    pub fn usage_by_ip(&self) -> Vec<Value> {
+        let c = self.0.lock().unwrap();
+        let mut st = match c.prepare("SELECT ip, COUNT(*) AS reqs, COALESCE(SUM(promptTokens+completionTokens),0) AS toks FROM usageHistory WHERE ip IS NOT NULL GROUP BY ip ORDER BY reqs DESC LIMIT 50") { Ok(s) => s, Err(_) => return vec![] };
+        st.query_map([], |r| Ok(json!({
+            "ip": r.get::<_,Option<String>>(0)?, "requests": r.get::<_,i64>(1)?, "tokens": r.get::<_,i64>(2)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    }
+    // ---------- proxy pools ----------
+    pub fn list_pools(&self) -> Vec<Value> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT id,name,url,isActive,createdAt,updatedAt FROM proxyPools ORDER BY createdAt").unwrap();
+        st.query_map([], |r| Ok(json!({
+            "id": r.get::<_,String>(0)?, "name": r.get::<_,Option<String>>(1)?, "url": r.get::<_,String>(2)?,
+            "isActive": r.get::<_,Option<i64>>(3)?.unwrap_or(1), "createdAt": r.get::<_,String>(4)?, "updatedAt": r.get::<_,String>(5)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    }
+    pub fn get_pool(&self, id: &str) -> Option<Value> {
+        self.list_pools().into_iter().find(|v| v["id"] == id)
+    }
+    pub fn upsert_pool(&self, v: &Value) -> anyhow::Result<Value> {
+        let now = now_iso();
+        let id = v["id"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(new_id);
+        let c = self.0.lock().unwrap();
+        let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM proxyPools WHERE id=?1)", params![id], |r| r.get(0)).unwrap_or(false);
+        let created = if exists { c.query_row("SELECT createdAt FROM proxyPools WHERE id=?1", params![id], |r| r.get::<_,String>(0)).unwrap_or_else(|_| now.clone()) } else { now.clone() };
+        c.execute("INSERT INTO proxyPools(id,name,url,isActive,createdAt,updatedAt) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET name=excluded.name,url=excluded.url,isActive=excluded.isActive,updatedAt=excluded.updatedAt",
+            params![id, v["name"].as_str(), v["url"].as_str().unwrap_or(""), v["isActive"].as_i64().unwrap_or(1), created, now])?;
+        drop(c);
+        Ok(self.get_pool(&id).unwrap_or(json!({})))
+    }
+    pub fn delete_pool(&self, id: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM proxyPools WHERE id=?1", params![id])?;
+        Ok(())
+    }
+    /// Enkripsi field rahasia plaintext lama (koneksi & node) sekali jalan saat boot.
+    fn encrypt_legacy_secrets(&self) {
+        for table in ["providerConnections", "providerNodes"] {
+            let rows: Vec<(String, String)> = {
+                let c = self.0.lock().unwrap();
+                let sql = format!("SELECT id,data FROM {table}");
+                let mut out: Vec<(String, String)> = vec![];
+                if let Ok(mut st) = c.prepare(&sql) {
+                    if let Ok(m) = st.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))) {
+                        out = m.filter_map(|r| r.ok()).collect();
+                    }
+                }
+                out
+            };
+            for (id, data_str) in rows {
+                if let Ok(data) = serde_json::from_str::<Value>(&data_str) {
+                    let enc = crate::mistral::encrypt_data(&data);
+                    if enc != data {
+                        let sql = format!("UPDATE {table} SET data=?1 WHERE id=?2");
+                        let _ = self.0.lock().unwrap().execute(&sql, params![serde_json::to_string(&enc).unwrap_or_default(), id]);
+                    }
+                }
+            }
+        }
     }
     pub fn usage_by_provider(&self) -> Vec<Value> {
         let c = self.0.lock().unwrap();
@@ -279,7 +344,7 @@ impl Db {
     }
     pub fn import_backup(&self, b: &Value) -> anyhow::Result<Value> {
         let mut counts = json!({});
-        if let Some(s) = b.get("settings") { self.put_settings(s)?; }
+        if let Some(s) = b["settings"].as_object() { self.put_settings(&Value::Object(s.clone()))?; }
         let mut n = 0;
         if let Some(arr) = b["connections"].as_array() {
             for c in arr { if self.upsert_connection(c["id"].as_str().unwrap_or(""), c).is_ok() { n += 1; } }
@@ -308,16 +373,16 @@ impl Db {
             }
         }
         counts["modelOverrides"] = json!(n);
-        // apiKeys: impor hanya bila key belum ada (hindari reset key yang sedang dipakai)
         let mut n = 0;
         if let Some(arr) = b["apiKeys"].as_array() {
             for k in arr {
                 if let Some(key) = k["key"].as_str() {
                     if self.find_api_key(key).is_none() {
                         let id = k["id"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(new_id);
+                        let now = now_iso();
                         let _ = self.0.lock().unwrap().execute(
                             "INSERT OR IGNORE INTO apiKeys(id,key,name,isActive,createdAt,limits,quota,expiresAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                            params![id, key, k["name"].as_str(), k["isActive"].as_i64().unwrap_or(1), k["createdAt"].as_str().unwrap_or(&now_iso()),
+                            params![id, key, k["name"].as_str(), k["isActive"].as_i64().unwrap_or(1), k["createdAt"].as_str().unwrap_or(&now),
                                 k["limits"].to_string(), k["quota"].to_string(), k["expiresAt"].as_str()]);
                         n += 1;
                     }

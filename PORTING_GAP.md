@@ -30,18 +30,22 @@ Target: paritas fitur penuh. Dokumen ini dicatat dari audit kode asli
 - [ ] Executor/OAuth per-provider di luar pola HTTP generik: Codex (Responses API + OAuth), Claude Code, Gemini CLI, Kiro (EventStream), Cursor (protobuf), Antigravity, Copilot, Windsurf, dll (`open-sse/executors/*` ±50 file)
 - [ ] Web-cookie executors: chatgpt-web, gemini-web, deepseek-web, perplexity-web, grok-web, muse-web, dsb.
 - [ ] Alur OAuth per provider (authorization-code/PKCE/device per provider, token refresh terjadwal, import langganan) — baru Mistral Vibe yang lengkap
-- [ ] Media: image generation (`/v1/images/*`), TTS (`/v1/audio/*`), STT, video, embeddings khusus provider, search providers
-- [ ] Proxy pools: CRUD, rotasi per-provider (random/round-robin/subset), health-check massal + cleanup
-- [ ] Balanced fallback tingkat lanjut: health-tier (clean→suspect→cooldown), least-recently-used spread, least-busy strategy yang bisa dipilih
+- [x] Media passthrough: `/v1/images/generations`, `/v1/embeddings`, `/v1/audio/speech` (bytes), `/v1/audio/transcriptions` (multipart) — generik OpenAI-compatible + header Mistral; catatan live: token seat Mistral hanya diterima di chat completions (embeddings/audio dibalas 401/402 upstream), image jerouter sedang down di sisi mereka
+- [ ] Video generation & search providers (endpoint khusus belum ada)
+- [x] Proxy pools: CRUD + test per pool + proxy per koneksi (single pool / proxyUrl langsung) dipakai executor
+- [ ] Rotasi multi-pool per provider (random/round-robin/subset) + health-check massal + cleanup
+- [x] Routing strategy bisa dipilih di settings (`balanced` | `least-busy`); balanced dengan health cooldown (≥3 gagal/60 dtk → terakhir), least-busy urut in-flight
+- [ ] Least-recently-used spread antar akun
 - [ ] Anti-flaky guard penuh (retry lintas akun untuk body kosong/JSON terpotong di semua format) — saat ini versi ringan khusus OpenAI
 - [ ] RTK / Headroom token saver (kompresi tool_result)
 - [ ] MITM (`src/mitm`, alias cache), tunnel/cloud sync, pxpipe
-- [ ] Spam/abuse ranking + IP blacklist, security-log, login lockout & session revoke (admin center)
+- [x] Spam ranking per IP dari usage + IP blacklist 403 di /v1 (login dashboard tidak terpengaruh), UI di Usage
+- [ ] Security-log, login lockout & session revoke (admin center)
 - [ ] Cloudflare Workers AI provider (53 model + pricing)
 - [ ] MCP gateway & plugin (`src/app/api/mcp/*`), cli-tools settings writers (±20 tool), notifications/webhooks, pricing catalog, tags
 - [ ] `/v1beta` API, shutdown/version endpoints, cache endpoints
 - [ ] i18n dashboard 34 bahasa (UI Rust saat ini Bahasa Indonesia)
-- [ ] Enkripsi at-rest untuk semua field kredensial (saat ini hanya Mistral; koneksi API-key lain plaintext di `data`)
+- [x] Enkripsi at-rest AES-256-GCM untuk semua field kredensial (apiKey/accessToken/refreshToken/idToken) di koneksi & node, migrasi otomatis data lama saat boot, masking di semua respons dashboard
 - [ ] Test suite upstream (±5.198 unit test) — Rust saat ini 13 unit test
 
 ### Ada backend-nya, UI/UX-nya belum selengkap asli

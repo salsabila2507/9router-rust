@@ -229,6 +229,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
         <div class="field"><label>Nama koneksi</label><input id="connName" placeholder="mis. akun utama"></div>
         <div class="field"><label>API key</label><input id="connKey" placeholder="tempel API key" size="32"></div>
         <div class="field"><label>Custom headers (JSON, opsional)</label><input id="connHeaders" placeholder='{"User-Agent":"…"}' size="26"></div>
+        <div class="field"><label>Proxy pool</label><select id="connPool"><option value="">Tanpa proxy</option></select></div>
         <button onclick="addConn()">Simpan koneksi</button>
       </div>
       <h3>Koneksi tersimpan</h3>
@@ -401,6 +402,14 @@ canvas#usageChart{width:100%;height:185px;display:block}
         <button class="secondary" onclick="loadSettings(true)">Muat ulang</button>
         <button class="secondary" onclick="formatSettings()">Rapikan JSON</button>
       </div>
+      <h3>Proxy pools</h3>
+      <p class="hint">Proxy HTTP/SOCKS per koneksi (pilih saat menambah koneksi di tab Providers). Tes mengirim GET https://example.com lewat proxy itu.</p>
+      <div class="formrow">
+        <div class="field"><label>Nama</label><input id="poolName" placeholder="mis. pool-sg"></div>
+        <div class="field"><label>URL proxy</label><input id="poolUrl" placeholder="http://user:pass@host:8080" size="36"></div>
+        <button class="blue" onclick="addPool()">Tambah pool</button>
+      </div>
+      <div id="poolsWrap" class="empty">Belum ada proxy pool.</div>
       <h3>Backup &amp; restore</h3>
       <p class="hint">Ekspor berisi semua koneksi, custom provider, combo, API key, injection, dan settings. <b>Anggap file backup sebagai rahasia</b> — ia memuat kredensial.</p>
       <div class="formrow"><button class="blue" onclick="exportBackup()">⬇ Ekspor backup (JSON)</button></div>
@@ -442,7 +451,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
 
 <script>
 let TOK = localStorage.getItem('token') || '';
-let S = {providers:[], connections:[], nodes:[], combos:[], keys:[], injections:[], usage:null, models:[], settings:null, testResults:{}, lastTestRun:[]};
+let S = {providers:[], connections:[], nodes:[], combos:[], keys:[], injections:[], usage:null, models:[], settings:null, testResults:{}, lastTestRun:[], pools:[], spam:{ranking:[], blockedIps:[]}};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const mask = v => { v = String(v||''); return v.length > 8 ? v.slice(0,4)+'…'+v.slice(-4) : (v ? '••••' : '—'); };
@@ -500,13 +509,14 @@ async function enter(){
 
 /* ---------- data ---------- */
 async function loadAll(){
-  const [p,c,n,cb,k,inj,u,ms] = await Promise.all([
+  const [p,c,n,cb,k,inj,u,ms,pl,sp] = await Promise.all([
     api('/api/providers'), api('/api/connections'), api('/api/nodes'),
-    api('/api/combos'), api('/api/api-keys'), api('/api/injections'), api('/api/usage'), api('/api/models')
+    api('/api/combos'), api('/api/api-keys'), api('/api/injections'), api('/api/usage'), api('/api/models'),
+    api('/api/proxy-pools'), api('/api/spam-ranking')
   ]);
   S.providers = p.providers || []; S.connections = c.connections || []; S.nodes = n.nodes || [];
   S.combos = cb.combos || []; S.keys = k.apiKeys || []; S.injections = inj.injections || []; S.usage = u; S.models = ms.models || [];
-  fillProviderSelect(); fillPlaygroundSelect(); loadTemplates(); renderOverview(); renderProviders(); renderConns(); renderNodes(); renderCombos(); renderKeys(); renderInjections(); renderUsage(); renderModels();
+  S.pools = pl.pools || []; S.spam = sp; fillProviderSelect(); fillPlaygroundSelect(); fillPoolSelect(); loadTemplates(); renderOverview(); renderPools(); renderProviders(); renderConns(); renderNodes(); renderCombos(); renderKeys(); renderInjections(); renderUsage(); renderModels();
 }
 
 function statCard(n, l, i){ return `<div class="stat" style="background:${STATCOL[(i||0)%STATCOL.length]}"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`; }
@@ -654,6 +664,7 @@ async function addConn(){
   const body = {provider: $('connProvider').value, authType:'apikey', name: $('connName').value, data:{apiKey: $('connKey').value}};
   const hdrTxt = $('connHeaders').value.trim();
   if(hdrTxt){ try { body.data.customHeaders = JSON.parse(hdrTxt); } catch(e){ toast('Custom headers harus JSON valid, contoh: {"User-Agent":"…"}', false); return; } }
+  if($('connPool').value) body.data.proxyPoolId = $('connPool').value;
   if(!body.provider || !body.data.apiKey){ toast('Pilih provider dan isi API key', false); return; }
   const r = await api('/api/connections', {method:'POST', body: JSON.stringify(body)});
   if(r.connection){ toast('Koneksi tersimpan'); $('connKey').value=''; await loadAll(); }
@@ -1047,7 +1058,7 @@ function renderUsage(){
   const bpHtml = bp.length ? `<h3>Per provider</h3><table><thead><tr><th>Provider</th><th>Request</th><th>Token</th><th>Rata-rata respons</th></tr></thead><tbody>${
       bp.map(b => `<tr><td><b>${esc(b.provider||'-')}</b></td><td>${b.requests}</td><td>${Number(b.tokens).toLocaleString('id-ID')}</td><td>${b.avgLatencyMs ? Math.round(b.avgLatencyMs) + ' ms' : '—'}</td></tr>`).join('')
     }</tbody></table>` : '';
-  $('usageTable').innerHTML = bpHtml + (rec.length
+  $('usageTable').innerHTML = bpHtml + spamTableHtml() + (rec.length
     ? `<table><thead><tr><th>Waktu</th><th>Provider</th><th>Model</th><th>Prompt</th><th>Completion</th><th>Status</th></tr></thead><tbody>${
       rec.map(r => `<tr><td>${esc(r.timestamp)}</td><td>${esc(r.provider||'')}</td><td>${esc(r.model||'')}</td><td>${r.promptTokens||0}</td><td>${r.completionTokens||0}</td><td><span class="badge ${String(r.status).startsWith('ok')?'on':'off'}">${esc(r.status||'')}</span></td></tr>`).join('')
     }</tbody></table>`
@@ -1094,6 +1105,47 @@ async function importBackup(){
   const r = await api('/api/backup/import', {method:'POST', body: JSON.stringify({backup: parsed})});
   if(r.ok){ toast('Impor selesai: ' + JSON.stringify(r.imported)); await loadAll(); }
   else toast(r.error || 'Gagal impor', false);
+}
+
+/* ---------- proxy pools ---------- */
+function fillPoolSelect(){
+  const sel = $('connPool'); if(!sel) return; const cur = sel.value;
+  sel.innerHTML = '<option value="">Tanpa proxy</option>' + S.pools.filter(pl => pl.isActive == 1).map(pl => `<option value="${esc(pl.id)}">${esc(pl.name || pl.url)}</option>`).join('');
+  if(cur) sel.value = cur;
+}
+function renderPools(){
+  const w = $('poolsWrap'); if(!w) return;
+  if(!S.pools.length){ w.className='empty'; w.textContent='Belum ada proxy pool.'; return; }
+  w.className='';
+  w.innerHTML = `<table><thead><tr><th>Nama</th><th>URL</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${
+    S.pools.map(pl => `<tr><td><b>${esc(pl.name||'-')}</b></td><td style="word-break:break-all">${esc(pl.url)}</td><td><span class="badge ${pl.isActive==1?'on':'off'}">${pl.isActive==1?'aktif':'nonaktif'}</span></td><td style="white-space:nowrap"><button class="small blue" onclick="testPool('${esc(pl.id)}')">Tes</button> <button class="danger small" onclick="delItem('/api/proxy-pools/${esc(pl.id)}','proxy pool')">Hapus</button></td></tr>`).join('')
+  }</tbody></table>`;
+}
+async function addPool(){
+  const body = {name: $('poolName').value, url: $('poolUrl').value.trim(), isActive: 1};
+  if(!body.url){ toast('URL proxy wajib diisi', false); return; }
+  const r = await api('/api/proxy-pools', {method:'POST', body: JSON.stringify(body)});
+  if(r.pool){ toast('Proxy pool tersimpan'); $('poolName').value=''; $('poolUrl').value=''; await loadAll(); }
+  else toast(r.error || 'Gagal menyimpan', false);
+}
+async function testPool(id){
+  toast('Mengetes proxy…');
+  const r = await api('/api/proxy-pools/' + id + '/test', {method:'POST', body: JSON.stringify({})});
+  if(r.ok) toast('Proxy OK (HTTP ' + r.status + ')');
+  else toast('Proxy gagal: ' + (r.error || ('HTTP ' + r.status)), false);
+}
+/* ---------- spam ranking / blacklist ---------- */
+async function setBlocked(ip, blocked){
+  const r = await api('/api/blocked-ips', {method:'POST', body: JSON.stringify({ip, blocked})});
+  if(r.ok !== false){ toast(blocked ? ('IP ' + ip + ' diblokir dari /v1') : ('IP ' + ip + ' dibuka lagi')); await loadAll(); }
+  else toast(r.error || 'Gagal', false);
+}
+function spamTableHtml(){
+  const ranking = S.spam?.ranking || []; const blocked = new Set(S.spam?.blockedIps || []);
+  if(!ranking.length) return '';
+  return `<h3>Pemanggil tersering (spam ranking)</h3><table><thead><tr><th>IP</th><th>Request</th><th>Token</th><th>Status</th><th>Aksi</th></tr></thead><tbody>${
+    ranking.slice(0,15).map(r => `<tr><td><code>${esc(r.ip)}</code></td><td>${r.requests}</td><td>${Number(r.tokens).toLocaleString('id-ID')}</td><td>${blocked.has(r.ip) ? '<span class="badge off">diblokir</span>' : '<span class="badge on">normal</span>'}</td><td>${blocked.has(r.ip) ? `<button class="small mint" onclick="setBlocked('${esc(r.ip)}', false)">Buka blokir</button>` : `<button class="danger small" onclick="setBlocked('${esc(r.ip)}', true)">Blokir dari /v1</button>`}</td></tr>`).join('')
+  }</tbody></table>`;
 }
 
 /* ---------- hapus generik ---------- */

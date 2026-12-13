@@ -73,11 +73,9 @@ pub async fn list_connections(State(s): State<AppState>, headers: HeaderMap) -> 
     if !authed(&headers) { return deny(); }
     let mut conns = s.db.list_connections(None);
     for c in &mut conns {
-        if c["provider"] == crate::mistral::PROVIDER_ID {
-            // token tidak pernah dikembalikan mentah ke dashboard (mask 4+4)
-            let plain = crate::mistral::decrypt_data(&c["data"]);
-            c["data"] = crate::mistral::mask_data(&plain);
-        }
+        // kredensial tidak pernah dikembalikan mentah ke dashboard (mask 4+4)
+        let plain = crate::mistral::decrypt_data(&c["data"]);
+        c["data"] = crate::mistral::mask_data(&plain);
     }
     (StatusCode::OK, Json(json!({"connections": conns}))).into_response()
 }
@@ -278,6 +276,7 @@ pub async fn create_connection(State(s): State<AppState>, headers: HeaderMap, Js
     let id = body["id"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string()).unwrap_or_else(new_id);
     body["id"] = json!(id);
     if body["data"].is_null() { body["data"] = json!({}); }
+    body["data"] = crate::mistral::encrypt_data(&body["data"]);
     match s.db.upsert_connection(&id, &body) {
         Ok(v) => (StatusCode::OK, Json(json!({"connection": v}))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
@@ -292,7 +291,12 @@ pub async fn delete_connection(State(s): State<AppState>, headers: HeaderMap, Pa
 
 pub async fn list_nodes(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if !authed(&headers) { return deny(); }
-    (StatusCode::OK, Json(json!({"nodes": s.db.list_nodes()}))).into_response()
+    let mut nodes = s.db.list_nodes();
+    for n in &mut nodes {
+        let plain = crate::mistral::decrypt_data(&n["data"]);
+        n["data"] = crate::mistral::mask_data(&plain);
+    }
+    (StatusCode::OK, Json(json!({"nodes": nodes}))).into_response()
 }
 
 pub async fn create_node(State(s): State<AppState>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
@@ -304,6 +308,7 @@ pub async fn create_node(State(s): State<AppState>, headers: HeaderMap, Json(mut
         })).unwrap_or_else(new_id);
     body["id"] = json!(raw);
     if body["type"].is_null() { body["type"] = json!("custom"); }
+    if body["data"].is_object() { body["data"] = crate::mistral::encrypt_data(&body["data"]); }
     match s.db.upsert_node(&raw, &body) {
         Ok(v) => (StatusCode::OK, Json(json!({"node": v}))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
@@ -414,6 +419,7 @@ pub async fn usage(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let mut out = s.db.usage_summary();
     out["recent"] = json!(s.db.recent_usage(50));
     out["byProvider"] = json!(s.db.usage_by_provider());
+    out["byIp"] = json!(s.db.usage_by_ip());
     (StatusCode::OK, Json(out)).into_response()
 }
 
@@ -446,7 +452,11 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
         };
     }
     let base_override = body["baseUrl"].as_str().unwrap_or("").to_string();
-    let key = body["data"]["apiKey"].as_str().or_else(|| body["apiKey"].as_str()).unwrap_or("").to_string();
+    let key = body["connectionId"].as_str()
+        .and_then(|id| s.db.get_connection(id))
+        .map(|c| crate::mistral::decrypt_data(&c["data"])["apiKey"].as_str().unwrap_or("").to_string())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| body["data"]["apiKey"].as_str().or_else(|| body["apiKey"].as_str()).unwrap_or("").to_string());
     let base = if !base_override.is_empty() { base_override.clone() }
         else if let Some(n) = s.db.get_node(&provider) { n["data"]["baseUrl"].as_str().unwrap_or("").to_string() }
         else { registry::find_provider(&provider).and_then(|p| p["baseUrl"].as_str().map(|x| x.to_string())).unwrap_or_default() };
@@ -554,4 +564,74 @@ pub async fn prompt_templates(headers: HeaderMap) -> Response {
          "turns":[{"role":"user","content":"Halo, aku lagi belajar."},{"role":"assistant","content":"Halo juga! Senang membantu. Kamu mau belajar apa hari ini?"}]},
     ]);
     (StatusCode::OK, Json(json!({"templates": templates}))).into_response()
+}
+
+
+/// GET /api/proxy-pools
+pub async fn list_pools(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    (StatusCode::OK, Json(json!({"pools": s.db.list_pools()}))).into_response()
+}
+
+/// POST /api/proxy-pools {name?, url, isActive?}
+pub async fn create_pool(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    if body["url"].as_str().unwrap_or("").is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "url proxy wajib"}))).into_response();
+    }
+    match s.db.upsert_pool(&body) {
+        Ok(v) => (StatusCode::OK, Json(json!({"pool": v}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// DELETE /api/proxy-pools/{id}
+pub async fn delete_pool(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let _ = s.db.delete_pool(&id);
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+/// POST /api/proxy-pools/{id}/test — GET https://example.com lewat proxy tsb.
+pub async fn test_pool(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let pool = match s.db.get_pool(&id) {
+        Some(p) => p,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "pool tidak ditemukan"}))).into_response(),
+    };
+    let url = pool["url"].as_str().unwrap_or("").to_string();
+    let client = match reqwest::Proxy::all(&url).ok().map(|px| reqwest::Client::builder().proxy(px).timeout(std::time::Duration::from_secs(30)).build()) {
+        Some(Ok(c)) => c,
+        _ => return (StatusCode::OK, Json(json!({"ok": false, "error": "URL proxy tidak valid"}))).into_response(),
+    };
+    match client.get("https://example.com").send().await {
+        Ok(r) => (StatusCode::OK, Json(json!({"ok": r.status().is_success(), "status": r.status().as_u16()}))).into_response(),
+        Err(e) => (StatusCode::OK, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+    }
+}
+
+/// GET /api/spam-ranking — IP pemanggil tersering dari usageHistory.
+pub async fn spam_ranking(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    let settings = s.db.get_settings();
+    (StatusCode::OK, Json(json!({"ranking": s.db.usage_by_ip(), "blockedIps": settings["blockedIps"].as_array().cloned().unwrap_or_default()}))).into_response()
+}
+
+/// POST /api/blocked-ips {ip, blocked: bool} — blokir/buka IP di endpoint /v1 (login dashboard tidak terpengaruh).
+pub async fn set_blocked_ip(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let ip = body["ip"].as_str().unwrap_or("").trim().to_string();
+    if ip.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "ip wajib"}))).into_response();
+    }
+    let blocked = body["blocked"].as_bool().unwrap_or(true);
+    let mut settings = s.db.get_settings();
+    let mut list: Vec<Value> = settings["blockedIps"].as_array().cloned().unwrap_or_default();
+    list.retain(|v| v.as_str() != Some(ip.as_str()));
+    if blocked { list.push(json!(ip)); }
+    settings["blockedIps"] = json!(list);
+    match s.db.put_settings(&settings) {
+        Ok(_) => (StatusCode::OK, Json(json!({"ok": true, "blockedIps": list}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
 }

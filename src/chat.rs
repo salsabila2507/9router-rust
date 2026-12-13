@@ -20,6 +20,8 @@ pub struct AppState {
     pub model_cache: Arc<Mutex<HashMap<String, (Instant, Vec<String>)>>>,
     pub pkce_sessions: Arc<Mutex<HashMap<String, crate::mistral::PkceSession>>>,
     pub model_rate: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    pub inflight: Arc<Mutex<HashMap<String, i64>>>,
+    pub conn_health: Arc<Mutex<HashMap<String, (i64, i64)>>>,
 }
 
 #[derive(Default)]
@@ -46,11 +48,37 @@ fn extract_key(headers: &HeaderMap) -> Option<String> {
 pub struct Caller {
     pub key_id: String,
     pub key_record: Option<Value>,
+    pub ip: Option<String>,
 }
 
-pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, Response> {
+/// IP klien: header proxy (CF/XFF) hanya dipercaya bila peer adalah loopback
+/// (cloudflared/SSH tunnel lokal) — selain itu pakai IP socket langsung.
+pub fn client_ip(headers: &HeaderMap, peer: Option<String>) -> Option<String> {
+    let peer = peer?;
+    let is_loop = peer.starts_with("127.0.0.1") || peer.starts_with("::1");
+    if is_loop {
+        for h in ["cf-connecting-ip", "x-forwarded-for"] {
+            if let Some(v) = headers.get(h).and_then(|x| x.to_str().ok()) {
+                let first = v.split(',').next().unwrap_or("").trim();
+                if !first.is_empty() { return Some(first.to_string()); }
+            }
+        }
+    }
+    Some(peer)
+}
+
+pub fn authenticate(state: &AppState, headers: &HeaderMap, peer_ip: Option<String>) -> Result<Caller, Response> {
+    let ip = client_ip(headers, peer_ip);
+    if let Some(ipv) = &ip {
+        let settings = state.db.get_settings();
+        if let Some(blocked) = settings["blockedIps"].as_array() {
+            if blocked.iter().any(|b| b.as_str() == Some(ipv.as_str())) {
+                return Err(err_json(StatusCode::FORBIDDEN, "IP Anda diblokir oleh dashboard"));
+            }
+        }
+    }
     if !state.db.has_api_keys() {
-        return Ok(Caller { key_id: "noauth".into(), key_record: None });
+        return Ok(Caller { key_id: "noauth".into(), key_record: None, ip });
     }
     let key = extract_key(headers).ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "Missing API key"))?;
     let rec = state.db.find_api_key(&key).ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "Invalid API key"))?;
@@ -63,7 +91,7 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, Res
             return Err(err_json(StatusCode::UNAUTHORIZED, "API key expired"));
         }
     }
-    Ok(Caller { key_id: rec["id"].as_str().unwrap_or("").to_string(), key_record: Some(rec) })
+    Ok(Caller { key_id: rec["id"].as_str().unwrap_or("").to_string(), key_record: Some(rec), ip })
 }
 
 fn check_limits(state: &AppState, caller: &Caller) -> Result<(), Response> {
@@ -245,8 +273,9 @@ fn upstream_for(db: &Db, provider_id: &str) -> Option<Upstream> {
 }
 
 fn conn_key(conn: &Value) -> String {
+    let plain = crate::mistral::decrypt_data(&conn["data"]);
     ["apiKey", "accessToken", "token", "key"].iter()
-        .find_map(|k| conn["data"][k].as_str()).unwrap_or("").to_string()
+        .find_map(|k| plain[k].as_str()).unwrap_or("").to_string()
 }
 
 fn build_request(client: &reqwest::Client, up: &Upstream, provider_id: &str, upstream_model: &str, req: &Value, conn: &Value, stream: bool) -> reqwest::RequestBuilder {
@@ -311,6 +340,56 @@ fn is_flaky_openai(v: &Value) -> bool {
     }
 }
 
+fn inflight_inc(state: &AppState, id: &str) { *state.inflight.lock().unwrap().entry(id.to_string()).or_insert(0) += 1; }
+fn inflight_dec(state: &AppState, id: &str) {
+    if let Some(v) = state.inflight.lock().unwrap().get_mut(id) { *v = (*v - 1).max(0); }
+}
+fn health_fail(state: &AppState, id: &str) {
+    let mut map = state.conn_health.lock().unwrap();
+    let e = map.entry(id.to_string()).or_insert((0, 0));
+    e.0 += 1; e.1 = crate::mistral::now_ms();
+}
+fn health_ok(state: &AppState, id: &str) {
+    if let Some(e) = state.conn_health.lock().unwrap().get_mut(id) { e.0 = 0; }
+}
+fn client_for_conn(state: &AppState, conn: &Value) -> reqwest::Client {
+    let plain = crate::mistral::decrypt_data(&conn["data"]);
+    let mut proxy_url: Option<String> = plain["proxyUrl"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
+    if proxy_url.is_none() {
+        if let Some(pid) = plain["proxyPoolId"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(pool) = state.db.get_pool(pid) {
+                if pool["isActive"].as_i64().unwrap_or(1) == 1 {
+                    proxy_url = pool["url"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(u) = proxy_url {
+        if let Ok(px) = reqwest::Proxy::all(&u) {
+            if let Ok(c) = reqwest::Client::builder().proxy(px).timeout(std::time::Duration::from_secs(600)).build() {
+                return c;
+            }
+        }
+    }
+    state.client.clone()
+}
+fn sort_connections(state: &AppState, conns: &mut Vec<Value>) {
+    conns.sort_by_key(|c| c["priority"].as_i64().unwrap_or(0));
+    let strategy = state.db.get_settings()["routingStrategy"].as_str().unwrap_or("balanced").to_string();
+    if strategy == "least-busy" {
+        let infl = state.inflight.lock().unwrap().clone();
+        conns.sort_by_key(|c| infl.get(c["id"].as_str().unwrap_or("")).copied().unwrap_or(0));
+    } else {
+        // balanced: koneksi dalam cooldown (gagal >=3, 60 dtk terakhir) ditaruh terakhir
+        let health = state.conn_health.lock().unwrap().clone();
+        let now = crate::mistral::now_ms();
+        conns.sort_by_key(|c| {
+            let (f, last) = health.get(c["id"].as_str().unwrap_or("")).copied().unwrap_or((0, 0));
+            if f >= 3 && now - last < 60_000 { 1 } else { 0 }
+        });
+    }
+}
+
 async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endpoint: &str) -> Response {
     let started_at = Instant::now();
     let requested = req["model"].as_str().unwrap_or("").to_string();
@@ -372,7 +451,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             attempts.push(last_err.clone());
             continue;
         }
-        conns.sort_by_key(|c| c["priority"].as_i64().unwrap_or(0));
+        sort_connections(&state, &mut conns);
 
         for conn0 in &conns {
             let mut conn = conn0.clone();
@@ -392,13 +471,17 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
             let mut attempt = 0;
             'attempt_loop: loop {
                 attempt += 1;
-                let rb = build_request(&state.client, &up, &target.provider, &target.upstream_model, &req, &conn, stream);
+                inflight_inc(&state, conn["id"].as_str().unwrap_or(""));
+                let proxy_client = client_for_conn(&state, &conn);
+                let rb = build_request(&proxy_client, &up, &target.provider, &target.upstream_model, &req, &conn, stream);
                 let resp = match rb.send().await {
                     Ok(r) => r,
-                    Err(e) => { last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); break 'attempt_loop; }
+                    Err(e) => { inflight_dec(&state, conn["id"].as_str().unwrap_or("")); health_fail(&state, conn["id"].as_str().unwrap_or("")); last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); break 'attempt_loop; }
                 };
                 let status = resp.status();
+                inflight_dec(&state, conn["id"].as_str().unwrap_or(""));
                 if !status.is_success() {
+                    health_fail(&state, conn["id"].as_str().unwrap_or(""));
                     // Mistral: 401 -> paksa refresh sekali lalu retry koneksi yang sama
                     if is_mistral && status.as_u16() == 401 && attempt == 1 {
                         match crate::mistral::ensure_fresh(&state.db, &state.client, &conn, true).await {
@@ -411,6 +494,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                     attempts.push(last_err.clone());
                     break 'attempt_loop;
                 }
+                health_ok(&state, conn["id"].as_str().unwrap_or(""));
                 if !stream {
                     let v: Value = match resp.json().await {
                         Ok(v) => v,
@@ -429,7 +513,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
                     }
                     let pt = translated["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
                     let ct = translated["usage"]["completion_tokens"].as_i64().or_else(|| translated["usage"]["output_tokens"].as_i64()).unwrap_or(0);
-                    state.db.log_usage_latency(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id, started_at.elapsed().as_millis() as i64);
+                    state.db.log_usage_full(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id, started_at.elapsed().as_millis() as i64, caller.ip.as_deref().unwrap_or(""));
                     release_concurrent(&state, &caller);
                     return (StatusCode::OK, Json(translated)).into_response();
                 } else {
@@ -462,6 +546,7 @@ fn stream_response(
         released: bool,
         saw_done: bool,
         started_ms: i64,
+        ip: String,
         fmt: String,
         model: String,
         id: String,
@@ -485,7 +570,7 @@ fn stream_response(
                     r.concurrent = (r.concurrent - 1).max(0);
                 }
             }
-            st.db.log_usage_latency(&st.provider, &st.model, &st.conn, &st.caller_key, &st.ep, st.pt, st.ct, "ok(stream)", &st.id, (crate::mistral::now_ms() - st.started_ms).max(0));
+            st.db.log_usage_full(&st.provider, &st.model, &st.conn, &st.caller_key, &st.ep, st.pt, st.ct, "ok(stream)", &st.id, (crate::mistral::now_ms() - st.started_ms).max(0), &st.ip);
         }
     }
 
@@ -496,6 +581,7 @@ fn stream_response(
         released: false,
         saw_done: false,
         started_ms: crate::mistral::now_ms(),
+        ip: caller.ip.clone().unwrap_or_default(),
         fmt: up.format.clone(),
         model: requested.to_string(),
         id: request_id.to_string(),
@@ -606,8 +692,8 @@ fn stream_response(
     r
 }
 
-pub async fn chat_completions(State(state): State<AppState>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
-    let caller = match authenticate(&state, &headers) { Ok(c) => c, Err(r) => return r };
+pub async fn chat_completions(State(state): State<AppState>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
+    let caller = match authenticate(&state, &headers, Some(peer.ip().to_string())) { Ok(c) => c, Err(r) => return r };
     if let Err(r) = check_limits(&state, &caller) { return r; }
     if body["stream"].as_bool().unwrap_or(false) && body["stream_options"].is_null() && body["model"].as_str().map(|m| !m.contains("claude")).unwrap_or(true) {
         body["stream_options"] = json!({"include_usage": true});
@@ -616,8 +702,8 @@ pub async fn chat_completions(State(state): State<AppState>, headers: HeaderMap,
 }
 
 /// POST /v1/messages (format Claude masuk) -> internal OpenAI -> upstream -> format Claude keluar (non-stream)
-pub async fn claude_messages(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let caller = match authenticate(&state, &headers) { Ok(c) => c, Err(r) => return r };
+pub async fn claude_messages(State(state): State<AppState>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let caller = match authenticate(&state, &headers, Some(peer.ip().to_string())) { Ok(c) => c, Err(r) => return r };
     if let Err(r) = check_limits(&state, &caller) { return r; }
     // Claude -> OpenAI internal
     let mut msgs: Vec<Value> = vec![];
@@ -763,8 +849,8 @@ pub async fn collect_models(state: &AppState) -> Vec<Value> {
     data
 }
 
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authenticate(&state, &headers) { return r; }
+pub async fn list_models(State(state): State<AppState>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap) -> Response {
+    if let Err(r) = authenticate(&state, &headers, Some(peer.ip().to_string())) { return r; }
     let data = collect_models(&state).await;
     (StatusCode::OK, Json(json!({"object":"list","data":data}))).into_response()
 }
@@ -772,6 +858,226 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
 /// Jalankan chat dari dashboard (playground): tanpa API key klien,
 /// caller ditandai "dashboard-test". Injection per-key tidak berlaku di jalur ini.
 pub async fn run_test_chat(state: AppState, body: Value) -> Response {
-    let caller = Caller { key_id: "dashboard-test".into(), key_record: None };
+    let caller = Caller { key_id: "dashboard-test".into(), key_record: None, ip: None };
     handle_chat_inner(state, caller, body, "/api/test-chat").await
+}
+
+// ---------- Media API: images / embeddings / audio (passthrough generik) ----------
+
+fn media_base_url(up: &Upstream) -> String {
+    registry::base_of(&up.url)
+}
+
+fn media_endpoint_url(base: &str, suffix: &str) -> String {
+    let b = base.trim_end_matches('/');
+    if b.ends_with("/v1") { format!("{b}{suffix}") } else { format!("{b}/v1{suffix}") }
+}
+
+fn apply_auth_headers(rb: reqwest::RequestBuilder, up: &Upstream, provider: &str, conn: &Value) -> reqwest::RequestBuilder {
+    if provider == crate::mistral::PROVIDER_ID {
+        let plain = crate::mistral::decrypt_data(&conn["data"]);
+        let mut rb = rb;
+        for (k, v) in crate::mistral::build_headers(&plain) { rb = rb.header(k, v); }
+        rb
+    } else {
+        let key = conn_key(conn);
+        if conn["data"]["authStyle"] == "x-api-key" {
+            if key.is_empty() { rb } else { rb.header("x-api-key", &key) }
+        } else if key.is_empty() { rb } else { rb.bearer_auth(&key) }
+    }
+}
+
+/// Passthrough JSON untuk images/embeddings/audio-speech.
+/// `suffix` = "/images/generations" | "/embeddings" | "/audio/speech".
+/// Untuk speech, respons upstream (audio bytes) diteruskan apa adanya.
+async fn media_json_inner(state: AppState, caller: Caller, mut req: Value, suffix: &str, endpoint: &str) -> Response {
+    let requested = req["model"].as_str().unwrap_or("").to_string();
+    if requested.is_empty() {
+        release_concurrent(&state, &caller);
+        return err_json(StatusCode::BAD_REQUEST, "Missing 'model'");
+    }
+    let (targets, _combo) = match resolve_targets(&state.db, &requested) {
+        Ok(v) => v,
+        Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
+    };
+    let request_id = new_id();
+    let mut last_err = String::from("no upstream configured");
+    let mut attempts: Vec<String> = vec![];
+
+    for target in &targets {
+        if target.provider.is_empty() { continue; }
+        let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
+        let up = match upstream_for(&state.db, &target.provider) {
+            Some(u) => u,
+            None => { last_err = format!("Provider '{}' has no baseUrl", target.provider); attempts.push(last_err.clone()); continue; }
+        };
+        let mut conns = state.db.active_connections(&target.provider);
+        if conns.is_empty() {
+            if let Some(node) = state.db.get_node(&target.provider) {
+                let mut synth = json!({"id":"node-inline","provider":target.provider,"data":node["data"]});
+                if synth["data"]["apiKey"].is_null() { synth["data"]["apiKey"] = json!(""); }
+                conns = vec![synth];
+            }
+        }
+        if conns.is_empty() {
+            last_err = format!("No active connection for provider '{}'", target.provider);
+            attempts.push(last_err.clone());
+            continue;
+        }
+        let url = media_endpoint_url(&media_base_url(&up), suffix);
+        for conn0 in &conns {
+            let mut conn = conn0.clone();
+            if is_mistral {
+                match crate::mistral::ensure_fresh(&state.db, &state.client, &conn, false).await {
+                    Ok(c) => conn = c,
+                    Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
+                }
+            }
+            req["model"] = json!(target.upstream_model);
+            let rb = apply_auth_headers(client_for_conn(&state, &conn).post(&url).header("content-type", "application/json"), &up, &target.provider, &conn).json(&req);
+            let resp = match rb.send().await {
+                Ok(r) => r,
+                Err(e) => { last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); continue; }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
+                attempts.push(last_err.clone());
+                continue;
+            }
+            if suffix == "/audio/speech" {
+                let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+                let bytes = resp.bytes().await.unwrap_or_default();
+                state.db.log_usage_latency(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, 0, 0, "ok", &request_id, 0);
+                release_concurrent(&state, &caller);
+                let mut r = Response::new(axum::body::Body::from(bytes));
+                r.headers_mut().insert("content-type", ctype.parse().unwrap_or_else(|_| "application/octet-stream".parse().unwrap()));
+                return r;
+            }
+            let mut v: Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => { last_err = format!("{}: bad JSON ({e})", target.provider); attempts.push(last_err.clone()); continue; }
+            };
+            if v.is_object() { v["model"] = json!(requested); }
+            let pt = v["usage"]["prompt_tokens"].as_i64().or_else(|| v["usage"]["input_tokens"].as_i64()).unwrap_or(0);
+            let ct = v["usage"]["completion_tokens"].as_i64().or_else(|| v["usage"]["output_tokens"].as_i64()).unwrap_or(0);
+            state.db.log_usage_latency(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, endpoint, pt, ct, "ok", &request_id, 0);
+            release_concurrent(&state, &caller);
+            return (StatusCode::OK, Json(v)).into_response();
+        }
+    }
+    release_concurrent(&state, &caller);
+    (StatusCode::BAD_GATEWAY, Json(json!({"error": {"message": last_err, "type": "upstream_error", "attempts": attempts}}))).into_response()
+}
+
+pub async fn images_generations(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let caller = match authenticate(&state, &headers, None) { Ok(c) => c, Err(r) => return r };
+    if let Err(r) = check_limits(&state, &caller) { return r; }
+    media_json_inner(state, caller, body, "/images/generations", "/v1/images/generations").await
+}
+
+pub async fn embeddings_ep(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let caller = match authenticate(&state, &headers, None) { Ok(c) => c, Err(r) => return r };
+    if let Err(r) = check_limits(&state, &caller) { return r; }
+    media_json_inner(state, caller, body, "/embeddings", "/v1/embeddings").await
+}
+
+pub async fn audio_speech(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let caller = match authenticate(&state, &headers, None) { Ok(c) => c, Err(r) => return r };
+    if let Err(r) = check_limits(&state, &caller) { return r; }
+    media_json_inner(state, caller, body, "/audio/speech", "/v1/audio/speech").await
+}
+
+struct MpField { name: String, text: Option<String>, file: Option<(Vec<u8>, String, String)> }
+
+pub async fn audio_transcriptions(State(state): State<AppState>, headers: HeaderMap, mut multipart: axum::extract::Multipart) -> Response {
+    let caller = match authenticate(&state, &headers, None) { Ok(c) => c, Err(r) => return r };
+    if let Err(r) = check_limits(&state, &caller) { return r; }
+    let mut fields: Vec<MpField> = vec![];
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        if let Some(fname) = field.file_name().map(|s| s.to_string()) {
+            let ct = field.content_type().map(|s| s.to_string()).unwrap_or_else(|| "application/octet-stream".into());
+            let bytes = field.bytes().await.unwrap_or_default().to_vec();
+            fields.push(MpField { name, text: None, file: Some((bytes, fname, ct)) });
+        } else {
+            let text = field.text().await.unwrap_or_default();
+            fields.push(MpField { name, text: Some(text), file: None });
+        }
+    }
+    let get_text = |k: &str| fields.iter().find(|f| f.name == k).and_then(|f| f.text.clone()).unwrap_or_default();
+    let requested = get_text("model");
+    if requested.is_empty() || !fields.iter().any(|f| f.file.is_some()) {
+        release_concurrent(&state, &caller);
+        return err_json(StatusCode::BAD_REQUEST, "Missing 'model' or audio file");
+    }
+    let (targets, _combo) = match resolve_targets(&state.db, &requested) {
+        Ok(v) => v,
+        Err(e) => { release_concurrent(&state, &caller); return err_json(StatusCode::BAD_REQUEST, &e); }
+    };
+    let request_id = new_id();
+    let mut last_err = String::from("no upstream configured");
+    let mut attempts: Vec<String> = vec![];
+
+    for target in &targets {
+        if target.provider.is_empty() { continue; }
+        let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
+        let up = match upstream_for(&state.db, &target.provider) {
+            Some(u) => u,
+            None => continue,
+        };
+        let mut conns = state.db.active_connections(&target.provider);
+        if conns.is_empty() {
+            if let Some(node) = state.db.get_node(&target.provider) {
+                let mut synth = json!({"id":"node-inline","provider":target.provider,"data":node["data"]});
+                if synth["data"]["apiKey"].is_null() { synth["data"]["apiKey"] = json!(""); }
+                conns = vec![synth];
+            }
+        }
+        if conns.is_empty() { last_err = format!("No active connection for '{}'", target.provider); attempts.push(last_err.clone()); continue; }
+        let url = media_endpoint_url(&media_base_url(&up), "/audio/transcriptions");
+        for conn0 in &conns {
+            let mut conn = conn0.clone();
+            if is_mistral {
+                match crate::mistral::ensure_fresh(&state.db, &state.client, &conn, false).await {
+                    Ok(c) => conn = c,
+                    Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
+                }
+            }
+            let mut form = reqwest::multipart::Form::new();
+            for f in &fields {
+                if f.name == "model" {
+                    form = form.text("model", target.upstream_model.clone());
+                } else if let Some((bytes, fname, ct)) = &f.file {
+                    let part = reqwest::multipart::Part::bytes(bytes.clone()).file_name(fname.clone()).mime_str(ct).unwrap_or_else(|_| reqwest::multipart::Part::bytes(bytes.clone()));
+                    form = form.part(f.name.clone(), part);
+                } else if let Some(text) = &f.text {
+                    form = form.text(f.name.clone(), text.clone());
+                }
+            }
+            let rb = apply_auth_headers(client_for_conn(&state, &conn).post(&url), &up, &target.provider, &conn).multipart(form);
+            let resp = match rb.send().await {
+                Ok(r) => r,
+                Err(e) => { last_err = format!("{}: {}", target.provider, e); attempts.push(last_err.clone()); continue; }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                last_err = format!("{} returned HTTP {}: {}", target.provider, status.as_u16(), &txt[..txt.len().min(300)]);
+                attempts.push(last_err.clone());
+                continue;
+            }
+            let mut v: Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => { last_err = format!("{}: bad JSON ({e})", target.provider); attempts.push(last_err.clone()); continue; }
+            };
+            if v.is_object() { v["model"] = json!(requested); }
+            state.db.log_usage_latency(&target.provider, &requested, conn["id"].as_str().unwrap_or(""), &caller.key_id, "/v1/audio/transcriptions", 0, 0, "ok", &request_id, 0);
+            release_concurrent(&state, &caller);
+            return (StatusCode::OK, Json(v)).into_response();
+        }
+    }
+    release_concurrent(&state, &caller);
+    (StatusCode::BAD_GATEWAY, Json(json!({"error": {"message": last_err, "type": "upstream_error", "attempts": attempts}}))).into_response()
 }

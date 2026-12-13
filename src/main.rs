@@ -30,6 +30,8 @@ async fn main() -> anyhow::Result<()> {
         model_cache: Arc::new(Mutex::new(HashMap::new())),
         pkce_sessions: Arc::new(Mutex::new(HashMap::new())),
         model_rate: Arc::new(Mutex::new(HashMap::new())),
+        inflight: Arc::new(Mutex::new(HashMap::new())),
+        conn_health: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Listener callback OIDC loopback (port 8766): menerima redirect browser
@@ -52,6 +54,10 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         // OpenAI-compatible API
         .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/images/generations", post(chat::images_generations))
+        .route("/v1/embeddings", post(chat::embeddings_ep))
+        .route("/v1/audio/speech", post(chat::audio_speech))
+        .route("/v1/audio/transcriptions", post(chat::audio_transcriptions))
         .route("/v1/messages", post(chat::claude_messages))
         .route("/v1/models", get(chat::list_models))
         .route("/health", get(|| async { "ok" }))
@@ -76,6 +82,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/backup", get(dashboard::export_backup))
         .route("/api/backup/import", post(dashboard::import_backup))
         .route("/api/prompt-templates", get(dashboard::prompt_templates))
+        .route("/api/proxy-pools", get(dashboard::list_pools).post(dashboard::create_pool))
+        .route("/api/proxy-pools/{id}", delete(dashboard::delete_pool))
+        .route("/api/proxy-pools/{id}/test", post(dashboard::test_pool))
+        .route("/api/spam-ranking", get(dashboard::spam_ranking))
+        .route("/api/blocked-ips", post(dashboard::set_blocked_ip))
         .route("/api/test-chat", post(dashboard::test_chat))
         .route("/oauth/mistral/callback", get(dashboard::mistral_callback))
         .route("/api/oauth/mistral/auth-url", get(dashboard::mistral_auth_url))
@@ -94,6 +105,6 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("WARNING: INITIAL_PASSWORD not set, dashboard password defaults to '123456' — set it before exposing!");
     }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }

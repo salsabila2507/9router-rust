@@ -377,7 +377,7 @@ fn decrypt_str(stored: &str, key: &[u8; 32]) -> String {
     }
 }
 
-const SECRET_FIELDS: [&str; 3] = ["accessToken", "refreshToken", "idToken"];
+const SECRET_FIELDS: [&str; 4] = ["accessToken", "refreshToken", "idToken", "apiKey"];
 
 pub fn encrypt_fields_with(data: &Value, key: &[u8; 32]) -> Value {
     let mut out = data.clone();
