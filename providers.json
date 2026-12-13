@@ -2696,10 +2696,10 @@
  {
   "id": "glm",
   "alias": "glm",
-  "authType": "apikey",
+  "authType": "oauth",
   "category": "oauth",
-  "baseUrl": "https://api.z.ai/api/anthropic/v1/messages",
-  "passthrough": false,
+  "baseUrl": "https://api.z.ai/api/coding/paas/v4/chat/completions",
+  "passthrough": true,
   "models": [
    {
     "id": "glm-5.3",
@@ -2733,7 +2733,15 @@
     "id": "glm-4.6v",
     "name": "GLM 4.6V (Vision)"
    }
-  ]
+  ],
+  "oauth": {
+   "providerId": "zai",
+   "cliInitUrl": "https://zcode.z.ai/api/v1/oauth/cli/init",
+   "cliPollUrl": "https://zcode.z.ai/api/v1/oauth/cli/poll",
+   "businessLoginUrl": "https://api.z.ai/api/auth/z/login",
+   "apiBaseUrl": "https://api.z.ai",
+   "planApiKeyName": "zcode-api-key"
+  }
  },
  {
   "id": "google-pse",

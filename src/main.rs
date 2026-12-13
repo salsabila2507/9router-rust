@@ -2,6 +2,7 @@ mod chat;
 mod dashboard;
 mod db;
 mod anthropic;
+mod glm;
 mod codex;
 mod mistral;
 mod registry;
@@ -138,6 +139,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/oauth/anthropic/exchange", post(dashboard::anthropic_exchange_paste))
         .route("/api/connections/{id}/anthropic/refresh", post(dashboard::anthropic_refresh_conn))
         .route("/oauth/anthropic/callback", get(dashboard::anthropic_callback))
+        .route("/api/oauth/glm/device-code", get(dashboard::glm_device_code))
+        .route("/api/oauth/glm/poll", post(dashboard::glm_poll))
         .route("/api/oauth/mistral/device-code", get(dashboard::mistral_device_code))
         .route("/api/oauth/mistral/poll", post(dashboard::mistral_poll))
         .route("/api/connections/{id}/mistral/refresh", post(dashboard::mistral_refresh_conn))

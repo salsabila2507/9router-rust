@@ -507,7 +507,7 @@ pub async fn test_connection(State(s): State<AppState>, headers: HeaderMap, Json
     let base_override = body["baseUrl"].as_str().unwrap_or("").to_string();
     let key = body["connectionId"].as_str()
         .and_then(|id| s.db.get_connection(id))
-        .map(|c| crate::mistral::decrypt_data(&c["data"])["apiKey"].as_str().unwrap_or("").to_string())
+        .map(|c| { let d = crate::mistral::decrypt_data(&c["data"]); d["apiKey"].as_str().or_else(|| d["accessToken"].as_str()).unwrap_or("").to_string() })
         .filter(|k| !k.is_empty())
         .unwrap_or_else(|| body["data"]["apiKey"].as_str().or_else(|| body["apiKey"].as_str()).unwrap_or("").to_string());
     let base = if !base_override.is_empty() { base_override.clone() }
@@ -938,5 +938,106 @@ pub async fn anthropic_refresh_conn(State(s): State<AppState>, headers: HeaderMa
     match crate::anthropic::ensure_fresh(&s.db, &s.client, &conn, true).await {
         Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response(),
+    }
+}
+
+// ---------- ZAI GLM OAuth (ZCode CLI polling flow, tanpa callback) ----------
+
+/// GET /api/oauth/glm/device-code — mulai flow polling ZCode (init dengan poll token acak).
+pub async fn glm_device_code(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authed(&headers) { return deny(); }
+    let poll_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let resp = s.client.post(crate::glm::CLI_INIT_URL)
+        .bearer_auth(&poll_token)
+        .header("Content-Type", "application/json")
+        .json(&crate::glm::init_body())
+        .send().await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("ZCode init failed: {e}")}))).into_response(),
+    };
+    let init_status = resp.status();
+    if !init_status.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("ZCode init HTTP {}: {}", init_status, &txt[..txt.len().min(200)])}))).into_response();
+    }
+    let payload: Value = match resp.json().await { Ok(v) => v, Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":"ZCode init bad JSON"}))).into_response() };
+    let data = &payload["data"];
+    let flow_id = data["flow_id"].as_str().unwrap_or("").to_string();
+    let authorize_url = data["authorize_url"].as_str().unwrap_or("").to_string();
+    if flow_id.is_empty() || authorize_url.is_empty() {
+        return (StatusCode::BAD_GATEWAY, Json(json!({"error": payload["msg"].as_str().unwrap_or("ZCode init returned no data")}))).into_response();
+    }
+    {
+        let mut map = s.pkce_sessions.lock().unwrap();
+        let now = crate::mistral::now_ms();
+        map.retain(|_, v| now - v.created_ms <= 10 * 60 * 1000);
+        map.insert(flow_id.clone(), crate::mistral::PkceSession { verifier: poll_token, nonce: "zai".to_string(), created_ms: now });
+    }
+    let expires_in = crate::glm::relative_expires_in(&data["expires_at"], crate::mistral::now_ms());
+    let interval = data["poll_interval_sec"].as_i64().filter(|v| *v > 0).unwrap_or(3);
+    (StatusCode::OK, Json(json!({
+        "device_code": flow_id,
+        "verification_uri": authorize_url,
+        "verification_uri_complete": authorize_url,
+        "expires_in": expires_in,
+        "interval": interval,
+    }))).into_response()
+}
+
+/// POST /api/oauth/glm/poll {deviceCode, name?} — pending -> 202, ready -> koneksi dibuat, fatal -> 400.
+pub async fn glm_poll(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authed(&headers) { return deny(); }
+    let device_code = body["deviceCode"].as_str().unwrap_or("").to_string();
+    if device_code.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"deviceCode wajib"}))).into_response();
+    }
+    let poll_token = {
+        let map = s.pkce_sessions.lock().unwrap();
+        map.get(&device_code).map(|sess| sess.verifier.clone())
+    };
+    let poll_token = match poll_token {
+        Some(t) => t,
+        None => return (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error":"sesi polling tidak ditemukan / kedaluwarsa — klik Connect lagi"}))).into_response(),
+    };
+    match crate::glm::poll_once(&s.client, &poll_token, &device_code).await {
+        crate::glm::PollOutcome::Pending => {
+            (StatusCode::ACCEPTED, Json(json!({"status":"pending"}))).into_response()
+        }
+        crate::glm::PollOutcome::Fatal(e) => {
+            s.pkce_sessions.lock().unwrap().remove(&device_code);
+            (StatusCode::BAD_REQUEST, Json(json!({"status":"fatal","error": e}))).into_response()
+        }
+        crate::glm::PollOutcome::Ready { plan_key, business_token, jwt_token, zai_refresh, user } => {
+            s.pkce_sessions.lock().unwrap().remove(&device_code);
+            let (data_plain, email) = crate::glm::map_tokens(&plan_key, &jwt_token, &business_token, &zai_refresh, &user);
+            let user_id = data_plain["providerSpecificData"]["userId"].as_str().unwrap_or("").to_string();
+            let name = body["name"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string())
+                .or_else(|| user["name"].as_str().map(|x| x.to_string()))
+                .unwrap_or_else(|| if !email.is_empty() { email.clone() } else { "ZAI GLM".to_string() });
+            let mut id = new_id();
+            for existing in s.db.list_connections(Some(crate::glm::PROVIDER_ID)) {
+                let plain = crate::mistral::decrypt_data(&existing["data"]);
+                let same_user = !user_id.is_empty() && plain["providerSpecificData"]["userId"].as_str() == Some(user_id.as_str());
+                let same_email = !email.is_empty() && existing["email"].as_str() == Some(email.as_str());
+                if same_user || same_email {
+                    id = existing["id"].as_str().unwrap_or("").to_string();
+                    break;
+                }
+            }
+            let conn = json!({
+                "provider": crate::glm::PROVIDER_ID,
+                "authType": "oauth",
+                "name": name,
+                "email": if email.is_empty() { Value::Null } else { json!(email) },
+                "priority": 0,
+                "isActive": 1,
+                "data": crate::mistral::encrypt_data(&data_plain),
+            });
+            match s.db.upsert_connection(&id, &conn) {
+                Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","connection": masked_conn(&s, &id)}))).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"status":"fatal","error": e.to_string()}))).into_response(),
+            }
+        }
     }
 }

@@ -694,6 +694,7 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
         let is_mistral = target.provider == crate::mistral::PROVIDER_ID;
         let is_codex = target.provider == crate::codex::PROVIDER_ID;
         let is_claude = target.provider == crate::anthropic::PROVIDER_ID;
+        let is_glm = target.provider == crate::glm::PROVIDER_ID;
         let up = match upstream_for(&state.db, &target.provider) {
             Some(u) => u,
             None => { last_err = format!("Provider '{}' has no baseUrl (executor khusus belum terport / node belum dibuat)", target.provider); attempts.push(last_err.clone()); continue; }
@@ -715,6 +716,12 @@ async fn handle_chat_inner(state: AppState, caller: Caller, mut req: Value, endp
 
         for conn0 in &conns {
             let mut conn = conn0.clone();
+            if is_glm {
+                match crate::glm::ensure_fresh_plain(&conn) {
+                    Ok(c) => conn = c,
+                    Err(e) => { last_err = e; attempts.push(last_err.clone()); continue; }
+                }
+            }
             if is_claude {
                 match crate::anthropic::ensure_fresh(&state.db, &state.client, &conn, false).await {
                     Ok(c) => conn = c,
