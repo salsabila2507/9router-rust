@@ -1,0 +1,67 @@
+mod chat;
+mod dashboard;
+mod db;
+mod registry;
+mod translate;
+
+use axum::{
+    routing::{delete, get, post},
+    Router,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tower_http::cors::CorsLayer;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(20127);
+    let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "data".into());
+    std::fs::create_dir_all(&data_dir)?;
+    let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| format!("{data_dir}/9router.db"));
+    let database = Arc::new(db::Db::open(&db_path)?);
+
+    let state = chat::AppState {
+        db: database,
+        client: reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(600))
+            .build()?,
+        limiter: Arc::new(Mutex::new(HashMap::new())),
+        model_cache: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    let app = Router::new()
+        // OpenAI-compatible API
+        .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/messages", post(chat::claude_messages))
+        .route("/v1/models", get(chat::list_models))
+        .route("/health", get(|| async { "ok" }))
+        // Dashboard API
+        .route("/api/auth/login", post(dashboard::login))
+        .route("/api/providers", get(dashboard::list_providers))
+        .route("/api/connections", get(dashboard::list_connections).post(dashboard::create_connection))
+        .route("/api/connections/{id}", delete(dashboard::delete_connection))
+        .route("/api/nodes", get(dashboard::list_nodes).post(dashboard::create_node))
+        .route("/api/nodes/{id}", delete(dashboard::delete_node))
+        .route("/api/combos", get(dashboard::list_combos).post(dashboard::create_combo))
+        .route("/api/combos/{id}", delete(dashboard::delete_combo))
+        .route("/api/api-keys", get(dashboard::list_api_keys).post(dashboard::create_api_key))
+        .route("/api/api-keys/{id}", axum::routing::patch(dashboard::update_api_key).delete(dashboard::delete_api_key))
+        .route("/api/injections", get(dashboard::list_injections).post(dashboard::create_injection))
+        .route("/api/injections/{id}", delete(dashboard::delete_injection))
+        .route("/api/settings", get(dashboard::get_settings).put(dashboard::put_settings))
+        .route("/api/usage", get(dashboard::usage))
+        .route("/api/test-connection", post(dashboard::test_connection))
+        // Dashboard statis
+        .route("/", get(|| async { axum::response::Html(include_str!("../static/index.html")) }))
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    let addr = format!("0.0.0.0:{port}");
+    eprintln!("9router-rust listening on http://{addr} (db: {db_path})");
+    if std::env::var("INITIAL_PASSWORD").is_err() {
+        eprintln!("WARNING: INITIAL_PASSWORD not set, dashboard password defaults to '123456' — set it before exposing!");
+    }
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><title>9Router Rust</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#101418;color:#e6edf3}
+header{padding:14px 20px;background:#161b22;border-bottom:1px solid #30363d;display:flex;gap:12px;align-items:center}
+button{background:#238636;color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer}
+button.secondary{background:#21262d;border:1px solid #30363d}
+input,select,textarea{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:7px;margin:3px}
+main{padding:20px;max-width:1100px;margin:auto}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:16px;margin:14px 0}
+pre{background:#0d1117;padding:10px;border-radius:8px;overflow:auto;max-height:320px}
+nav button{margin-right:6px}
+.hidden{display:none}
+</style></head><body>
+<header><strong>9Router Rust</strong><span id="who"></span><span style="flex:1"></span>
+<nav>
+<button class="secondary" onclick="show('providers')">Providers</button>
+<button class="secondary" onclick="show('custom')">Custom</button>
+<button class="secondary" onclick="show('combos')">Combos</button>
+<button class="secondary" onclick="show('keys')">API Keys</button>
+<button class="secondary" onclick="show('inject')">Injection</button>
+<button class="secondary" onclick="show('usage')">Usage</button>
+</nav></header>
+<main>
+<div id="login" class="card">
+<h3>Login dashboard</h3>
+<input id="pw" type="password" placeholder="INITIAL_PASSWORD">
+<button onclick="doLogin()">Login</button><span id="loginErr" style="color:#f85149"></span>
+</div>
+<div id="app" class="hidden">
+<section id="sec-providers" class="card"><h3>Providers (registry)</h3>
+<input id="pq" placeholder="cari provider/model" oninput="loadProviders()">
+<pre id="providers"></pre>
+<h4>Tambah koneksi API key</h4>
+<input id="connProvider" placeholder="provider id (mis. openai)">
+<input id="connKey" placeholder="apiKey">
+<input id="connName" placeholder="nama koneksi">
+<button onclick="addConn()">Simpan koneksi</button>
+<pre id="connections"></pre></section>
+
+<section id="sec-custom" class="card hidden"><h3>Custom provider (OpenAI-compatible)</h3>
+<input id="npId" placeholder="id (mis. jerouter)">
+<input id="npName" placeholder="nama">
+<input id="npBase" placeholder="baseURL https://.../v1" size="40">
+<select id="npFmt"><option value="openai">openai</option><option value="claude">claude</option><option value="gemini">gemini</option></select>
+<input id="npKey" placeholder="apiKey (opsional, atau buat koneksi)">
+<button onclick="addNode()">Simpan</button>
+<button class="secondary" onclick="loadNodes()">Refresh</button>
+<pre id="nodes"></pre></section>
+
+<section id="sec-combos" class="card hidden"><h3>Combos (fallback berurutan)</h3>
+<input id="cbName" placeholder="nama combo">
+<input id="cbModels" placeholder="provider/model1, provider/model2" size="50">
+<button onclick="addCombo()">Simpan combo</button>
+<pre id="combos"></pre></section>
+
+<section id="sec-keys" class="card hidden"><h3>API Keys</h3>
+<input id="keyName" placeholder="nama key">
+<button onclick="addKey()">Buat key</button>
+<button class="secondary" onclick="loadKeys()">Refresh</button>
+<pre id="keys"></pre></section>
+
+<section id="sec-inject" class="card hidden"><h3>Prompt Injection</h3>
+<select id="injType"><option>global</option><option>user</option><option>model</option><option>combo</option></select>
+<input id="injTarget" placeholder="target (kosong untuk global)">
+<select id="injMode"><option value="system">system</option><option value="chat">chat script</option></select>
+<select id="injPos"><option value="prepend">prepend</option><option value="append">append</option></select><br>
+<textarea id="injContent" rows="4" cols="80" placeholder="isi system prompt"></textarea><br>
+<textarea id="injTurns" rows="3" cols="80" placeholder='chat mode: [{"role":"user","content":"..."},{"role":"assistant","content":"..."}]'></textarea><br>
+<button onclick="addInj()">Simpan injection</button>
+<pre id="injections"></pre></section>
+
+<section id="sec-usage" class="card hidden"><h3>Usage</h3>
+<button class="secondary" onclick="loadUsage()">Refresh</button>
+<pre id="usage"></pre></section>
+</div>
+</main>
+<script>
+let TOK = localStorage.getItem('token') || '';
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{'Content-Type':'application/json', ...(TOK?{Authorization:'Bearer '+TOK}:{})}, ...opts});
+  return r.json().catch(()=>({}));
+}
+function show(tab){
+  document.querySelectorAll('#app section').forEach(s=>s.classList.add('hidden'));
+  document.getElementById('sec-'+tab).classList.remove('hidden');
+}
+async function doLogin(){
+  const r = await api('/api/auth/login',{method:'POST',body:JSON.stringify({password:document.getElementById('pw').value})});
+  if(r.token){ TOK=r.token; localStorage.setItem('token',TOK); enter(); }
+  else document.getElementById('loginErr').textContent = r.error||'gagal login';
+}
+async function enter(){
+  document.getElementById('login').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  document.getElementById('who').textContent='endpoint /v1 siap';
+  loadProviders(); loadConns(); loadNodes(); loadCombos(); loadKeys(); loadInjections(); loadUsage();
+}
+async function loadProviders(){
+  const q=(document.getElementById('pq').value||'').toLowerCase();
+  const r=await api('/api/providers');
+  const list=(r.providers||[]).filter(p=>!q||JSON.stringify(p).toLowerCase().includes(q));
+  document.getElementById('providers').textContent = list.map(p=>`${p.id}\t${p.authType}\t${p.baseUrl||'-'}\t${(p.models||[]).length} models`).join('\n');
+}
+async function loadConns(){ const r=await api('/api/connections'); document.getElementById('connections').textContent=JSON.stringify(r.connections||[],null,1); }
+async function addConn(){
+  const body={provider:connProvider.value,authType:'apikey',name:connName.value,data:{apiKey:connKey.value}};
+  await api('/api/connections',{method:'POST',body:JSON.stringify(body)}); loadConns();
+}
+async function loadNodes(){ const r=await api('/api/nodes'); document.getElementById('nodes').textContent=JSON.stringify(r.nodes||[],null,1); }
+async function addNode(){
+  const body={id:npId.value,name:npName.value,type:'custom',data:{baseUrl:npBase.value,format:npFmt.value,apiKey:npKey.value}};
+  await api('/api/nodes',{method:'POST',body:JSON.stringify(body)}); loadNodes();
+}
+async function loadCombos(){ const r=await api('/api/combos'); document.getElementById('combos').textContent=JSON.stringify(r.combos||[],null,1); }
+async function addCombo(){
+  const models=cbModels.value.split(',').map(s=>s.trim()).filter(Boolean);
+  await api('/api/combos',{method:'POST',body:JSON.stringify({name:cbName.value,models})}); loadCombos();
+}
+async function loadKeys(){ const r=await api('/api/api-keys'); document.getElementById('keys').textContent=JSON.stringify(r.apiKeys||[],null,1); }
+async function addKey(){ await api('/api/api-keys',{method:'POST',body:JSON.stringify({name:keyName.value})}); loadKeys(); }
+async function loadInjections(){ const r=await api('/api/injections'); document.getElementById('injections').textContent=JSON.stringify(r.injections||[],null,1); }
+async function addInj(){
+  let turns=[]; try{ turns=JSON.parse(injTurns.value||'[]'); }catch(e){}
+  const body={targetType:injType.value,target:injTarget.value,mode:injMode.value,position:injPos.value,content:injContent.value,turns,enabled:1};
+  await api('/api/injections',{method:'POST',body:JSON.stringify(body)}); loadInjections();
+}
+async function loadUsage(){ const r=await api('/api/usage'); document.getElementById('usage').textContent=JSON.stringify(r,null,1); }
+if(TOK) enter();
+</script></body></html>
