@@ -212,6 +212,7 @@ canvas#usageChart{width:100%;height:185px;display:block}
       <p class="hint">Registry bawaan (OAuth & API-key). Klik kartu untuk melihat <b>semua model</b> + test per model. Tambahkan API key untuk provider di bawah, atau bikin custom provider di tab Custom.</p>
       <div class="formrow">
         <div class="field"><label>Cari provider / model</label><input id="pq" placeholder="nama, model, kategori…" oninput="renderProviders()" size="38"></div>
+        <label style="display:flex;align-items:center;gap:7px;text-transform:none;font-size:13.5px"><input type="checkbox" id="provConnectedOnly" checked onchange="renderProviders()"> Hanya yang sudah terhubung (punya key/koneksi)</label>
       </div>
       <div id="providerCount" class="hint"></div>
       <div id="providersBody" class="pgrid"></div>
@@ -458,8 +459,9 @@ async function loadAll(){
 function statCard(n, l, i){ return `<div class="stat" style="background:${STATCOL[(i||0)%STATCOL.length]}"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`; }
 function renderOverview(){
   const u = S.usage || {};
+  const connPv = new Set([...S.connections.map(c => c.provider), ...S.nodes.map(n => n.id)]);
   $('stats').innerHTML =
-    statCard(S.providers.length, 'PROVIDER', 0) + statCard(S.connections.length, 'KONEKSI', 1) +
+    statCard(connPv.size, 'PROVIDER AKTIF', 0) + statCard(S.connections.length, 'KONEKSI', 1) +
     statCard(S.nodes.length, 'CUSTOM', 2) + statCard(S.combos.length, 'COMBO', 3) +
     statCard(S.keys.length, 'API KEY', 4) + statCard(u.totalRequests ?? 0, 'REQUEST', 5) +
     statCard(Number(u.totalTokens ?? 0).toLocaleString('id-ID'), 'TOTAL TOKEN', 6);
@@ -513,8 +515,14 @@ window.addEventListener('resize', () => drawChart());
 function badgeAuth(a){ const k = a==='oauth'?'oauth':(a==='apikey'?'apikey':'free'); return `<span class="badge ${k}">${esc(a||'-')}</span>`; }
 function renderProviders(){
   const q = ($('pq').value || '').toLowerCase();
-  const list = S.providers.filter(p => !q || JSON.stringify(p).toLowerCase().includes(q));
-  $('providerCount').textContent = `Menampilkan ${Math.min(list.length, 60)} dari ${list.length} provider`;
+  const connected = new Set([...S.connections.map(c => c.provider), ...S.nodes.map(n => n.id)]);
+  const onlyConn = $('provConnectedOnly')?.checked;
+  let list = S.providers.filter(p => !onlyConn || connected.has(p.id));
+  if(q) list = list.filter(p => JSON.stringify(p).toLowerCase().includes(q));
+  const totalShown = list.length;
+  $('providerCount').textContent = onlyConn
+    ? `${totalShown} provider terhubung (dari ${S.providers.length} di registry — matikan toggle untuk melihat semua)`
+    : `Menampilkan ${Math.min(totalShown, 60)} dari ${totalShown} provider di registry`;
   $('providersBody').innerHTML = list.slice(0,60).map(p => {
     const [bg] = palFor(p.id);
     const models = (p.models||[]).slice(0,4).map(m => `<span class="chip">${esc(m.id||m)}</span>`).join(' ');
@@ -523,7 +531,7 @@ function renderProviders(){
       <div class="head"><div class="avatar" style="background:${bg}">${esc(initials(p.id))}</div>
       <div style="min-width:0"><div class="nm">${esc(p.id)}</div><div class="al">${p.alias && p.alias!==p.id ? 'alias: '+esc(p.alias) : esc(p.category||'')}</div></div></div>
       <div class="url">${esc(p.baseUrl||'— (executor khusus)')}</div>
-      <div>${badgeAuth(p.authType)} ${p.passthrough ? '<span class="badge">passthrough</span>' : ''}</div>
+      <div>${badgeAuth(p.authType)} ${connected.has(p.id) ? '<span class="badge on">terhubung</span>' : ''} ${p.passthrough ? '<span class="badge">passthrough</span>' : ''}</div>
       <div style="margin-top:6px">${models}${more}</div>
       <div class="acts"><button class="small pink" onclick="openProvider('${esc(p.id)}')">Semua model (${(p.models||[]).length})</button><button class="small secondary" onclick="pickProvider('${esc(p.id)}')">+ Pakai</button></div>
     </div>`;
